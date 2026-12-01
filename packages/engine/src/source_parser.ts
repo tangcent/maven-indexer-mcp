@@ -20,6 +20,11 @@ export interface ClassDetail {
   language?: string;
 }
 
+/** A sources JAR as `resolveSourcesJar` names it: `<artifactId>-<version>-sources.jar`. */
+function isSourcesJar(jarPath: string): boolean {
+  return jarPath.toLowerCase().endsWith('-sources.jar');
+}
+
 export class SourceParser {
 
   public static async getClassDetail(
@@ -81,10 +86,12 @@ export class SourceParser {
         return result;
     }
 
-    // Fallback to decompilation if source not found in this JAR
-    // Note: This works best if the provided jarPath is the MAIN jar.
-    // If it is the sources jar, decompilation will fail (as it doesn't contain .class files),
-    // returning null.
+    // Fallback to decompilation if source not found in this JAR.
+    // A sources JAR holds no .class files, so it is not decompiled: the caller
+    // reads the class from the main JAR.
+    if (isSourcesJar(jarPath)) {
+        return null;
+    }
     if (type === 'source' || type === 'docs') {
         return this.decompileClass(jarPath, className, type);
     }
