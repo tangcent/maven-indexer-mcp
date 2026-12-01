@@ -849,7 +849,7 @@ async function resolveClassDetail(
   if (wantsSource && artifact.hasSource) {
     const sourceJarPath = resolveSourcesJar(artifact);
     try {
-      const detail = await SourceParser.getClassDetail(sourceJarPath, resolvedName, 'source');
+      const detail = await SourceParser.getClassDetail(sourceJarPath, resolvedName, 'source', resolveMainJar(artifact));
       if (detail && detail.source) {
         return {
           className: detail.className ?? displayName,

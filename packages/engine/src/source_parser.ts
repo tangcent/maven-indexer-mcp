@@ -4,6 +4,7 @@ import yauzl from 'yauzl';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { Config } from './config.js';
+import { ClassParser } from './class_parser.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,65 +26,110 @@ function isSourcesJar(jarPath: string): boolean {
   return jarPath.toLowerCase().endsWith('-sources.jar');
 }
 
+interface JarFile {
+  name: string;
+  data: Buffer;
+}
+
+/**
+ * Reads a JAR in one pass: the first entry named one of `names`, where the pass
+ * stops, and the entries before it whose file name (the part after the last
+ * `/`) is one of `fileNames`. Resolves null when the JAR cannot be opened. The
+ * JAR is closed in every case, also when the pass stops early.
+ */
+function readEntries(
+  jarPath: string,
+  names: string[],
+  fileNames: string[] = [],
+): Promise<{ named?: JarFile; sameFileName: JarFile[] } | null> {
+  return new Promise((resolve) => {
+    yauzl.open(jarPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
+      if (err || !zipfile) {
+        resolve(null);
+        return;
+      }
+      const sameFileName: JarFile[] = [];
+      const done = (named?: JarFile) => {
+        zipfile.close();
+        resolve({ named, sameFileName });
+      };
+      zipfile.on('error', () => done());
+      zipfile.on('end', () => done());
+      zipfile.on('entry', (entry) => {
+        const isNamed = names.includes(entry.fileName);
+        const fileName = entry.fileName.slice(entry.fileName.lastIndexOf('/') + 1);
+        if (!isNamed && !fileNames.includes(fileName)) {
+          zipfile.readEntry();
+          return;
+        }
+        const next = () => (isNamed ? done() : zipfile.readEntry());
+        zipfile.openReadStream(entry, (streamErr, stream) => {
+          if (streamErr || !stream) {
+            next();
+            return;
+          }
+          const chunks: Buffer[] = [];
+          stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+          stream.on('error', next);
+          stream.on('end', () => {
+            const file = { name: entry.fileName, data: Buffer.concat(chunks) };
+            if (isNamed) {
+              done(file);
+            } else {
+              sameFileName.push(file);
+              zipfile.readEntry();
+            }
+          });
+        });
+      });
+      zipfile.readEntry();
+    });
+  });
+}
+
+/** The package of a class name, '' for the default package. */
+function packageOf(className: string): string {
+  const dot = className.lastIndexOf('.');
+  return dot < 0 ? '' : className.slice(0, dot);
+}
+
+/** The package a Java or Kotlin source file declares, '' when it declares none. */
+function declaredPackage(source: string): string {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
+  return /^\s*package\s+([\p{L}\p{N}_$.]+)/mu.exec(code)?.[1] ?? '';
+}
+
+/** The file a class was compiled from, as the SourceFile attribute of its class file names it. */
+async function compiledFrom(classJarPath: string, className: string): Promise<string | undefined> {
+  const found = await readEntries(classJarPath, [className.replace(/\./g, '/') + '.class']);
+  if (!found?.named) return undefined;
+  try {
+    return ClassParser.parse(found.named.data).sourceFile;
+  } catch {
+    return undefined;
+  }
+}
+
 export class SourceParser {
 
+  /**
+   * @param classJarPath the JAR holding the class file, when `jarPath` is its
+   *   sources JAR: it names the file the class was compiled from.
+   */
   public static async getClassDetail(
     jarPath: string,
     className: string,
-    type: 'signatures' | 'docs' | 'source'
+    type: 'signatures' | 'docs' | 'source',
+    classJarPath?: string,
   ): Promise<ClassDetail | null> {
     if (type === 'signatures') {
       return this.getSignaturesWithJavap(jarPath, className);
     }
 
-    // className: com.example.MyClass
-    // internalPath: com/example/MyClass.java
-    const basePath = className.replace(/\./g, '/');
-    const candidates = [
-        basePath + '.java',
-        basePath + '.kt'
-    ];
-
-    const result = await new Promise<ClassDetail | null>((resolve, reject) => {
-        yauzl.open(jarPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
-            if (err || !zipfile) {
-                resolve(null);
-                return;
-            }
-
-            let found = false;
-
-            zipfile.readEntry();
-            zipfile.on('entry', (entry) => {
-                if (candidates.includes(entry.fileName)) {
-                    found = true;
-                    const language = entry.fileName.endsWith('.kt') ? 'kotlin' : 'java';
-                    zipfile.openReadStream(entry, (err, readStream) => {
-                        if (err || !readStream) {
-                            resolve(null);
-                            return;
-                        }
-
-                        const chunks: Buffer[] = [];
-                        readStream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-                        readStream.on('end', () => {
-                            const source = Buffer.concat(chunks).toString('utf-8');
-                            resolve(SourceParser.parse(className, source, type, language));
-                        });
-                    });
-                } else {
-                    zipfile.readEntry();
-                }
-            });
-
-            zipfile.on('end', () => {
-                if (!found) resolve(null);
-            });
-        });
-    });
-
-    if (result) {
-        return result;
+    const file = await this.findSourceFile(jarPath, className, classJarPath);
+    if (file) {
+        const language = file.name.endsWith('.kt') ? 'kotlin' : 'java';
+        return SourceParser.parse(className, file.data.toString('utf-8'), type, language);
     }
 
     // Fallback to decompilation if source not found in this JAR.
@@ -97,6 +143,37 @@ export class SourceParser {
     }
 
     return null;
+  }
+
+  /**
+   * The source file of a class: the one at the path of its package
+   * (`com/example/Foo.java` or `.kt`). A sources JAR may keep it elsewhere, as
+   * Kotlin does not tie files to package directories: under a directory named
+   * after the whole package (`com.example/Foo.kt`), under one that leaves out
+   * the common root package (`model/Foo.kt`), or in a file named after another
+   * class (`Models.kt`). There a file named after the class, or else after the
+   * file the class was compiled from, is taken when it declares the class's
+   * package. A nested class (`Outer$Inner`) is looked up at its path only.
+   */
+  private static async findSourceFile(jarPath: string, className: string, classJarPath?: string): Promise<JarFile | undefined> {
+    const basePath = className.replace(/\./g, '/');
+    const elsewhere = isSourcesJar(jarPath) && !className.includes('$');
+    const simpleName = className.slice(className.lastIndexOf('.') + 1);
+    const fileNames = elsewhere ? [simpleName + '.java', simpleName + '.kt'] : [];
+
+    const found = await readEntries(jarPath, [basePath + '.java', basePath + '.kt'], fileNames);
+    if (!found) return undefined;
+    if (found.named || !elsewhere) return found.named;
+
+    const pkg = packageOf(className);
+    const inPackage = (files: JarFile[]) => files.find(f => declaredPackage(f.data.toString('utf-8')) === pkg);
+    const sameName = inPackage(found.sameFileName);
+    if (sameName || !classJarPath) return sameName;
+
+    const fileName = await compiledFrom(classJarPath, className);
+    if (!fileName || fileNames.includes(fileName)) return undefined;
+    const byFileName = await readEntries(jarPath, [], [fileName]);
+    return byFileName ? inPackage(byFileName.sameFileName) : undefined;
   }
 
   private static async decompileClass(jarPath: string, className: string, type: 'source' | 'docs'): Promise<ClassDetail | null> {

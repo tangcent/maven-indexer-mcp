@@ -312,7 +312,7 @@ maybeRegister('get_class',
               if (artifact.hasSource) {
                   const sourceJarPath = resolveSourcesJar(artifact);
                   try {
-                      detail = await SourceParser.getClassDetail(sourceJarPath, resolvedClassName, type);
+                      detail = await SourceParser.getClassDetail(sourceJarPath, resolvedClassName, type, resolveMainJar(artifact));
                   } catch (e: any) {
                       // Ignore error and fallthrough to main jar (decompilation)
                       lastError = e.message;
