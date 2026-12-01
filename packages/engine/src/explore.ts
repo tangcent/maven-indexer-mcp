@@ -198,12 +198,12 @@ function hasPinningData(ctx?: ProjectContext): boolean {
  * artifacts whose `groupId:artifactId` appears in the project's dependency tree.
  * The resolved-tree version wins over the declared-tree version (Req 3.2).
  *
- * `searchClass` collapses versions per groupId:artifactId, so the version the
- * project actually declares is often absent from `artifacts`. `lookupExact`
+ * The class lookup collapses versions per groupId:artifactId, so the version the
+ * project actually uses is often absent from `artifacts`. `lookupExact`
  * lets us ask the index for that exact `g:a:v` instead of silently settling for
  * whatever version happened to survive de-duplication.
  */
-function pickProjectArtifact(
+export function pickProjectArtifact(
   artifacts: Artifact[],
   projectContext?: ProjectContext,
   lookupExact?: (groupId: string, artifactId: string, version: string) => Artifact | undefined,
@@ -239,27 +239,18 @@ function pickProjectArtifact(
 
   if (matching.length === 0) return undefined;
 
-  // Prefer the artifact whose version matches the resolved tree's version (Req 3.2)
-  for (const a of matching) {
-    const treeVersion = resolvedMap.get(`${a.groupId}:${a.artifactId}`);
-    if (treeVersion && a.version === treeVersion) {
-      return a;
-    }
-  }
-
-  // Then prefer the artifact whose version matches the declared tree's version
-  for (const a of matching) {
-    const treeVersion = declaredMap.get(`${a.groupId}:${a.artifactId}`);
-    if (treeVersion && a.version === treeVersion) {
-      return a;
-    }
-  }
-
-  // Only fall back to "whatever version we found" when the tree's own version
-  // is genuinely unavailable in the index. The exact lookup is limited to the
-  // artifacts that hold the class: any other dependency in the tree (the
-  // project itself, a sibling library) cannot serve it.
+  // The version of a tree: the candidate of that version, else that version
+  // looked up exactly, as the candidates hold one version per artifact. The
+  // resolved tree is tried in full before the declared one (Req 3.2), so a
+  // listed declared version does not win over a resolved one that is indexed.
+  // The exact lookup is limited to the artifacts that hold the class: any
+  // other dependency in the tree (the project itself, a sibling library)
+  // cannot serve it.
   const fromTree = (map: Map<string, string>): Artifact | undefined => {
+    for (const a of matching) {
+      const version = map.get(`${a.groupId}:${a.artifactId}`);
+      if (version && a.version === version) return a;
+    }
     if (!lookupExact) return undefined;
     for (const a of matching) {
       const version = map.get(`${a.groupId}:${a.artifactId}`);
@@ -269,6 +260,8 @@ function pickProjectArtifact(
     }
     return undefined;
   };
+  // Only fall back to "whatever version we found" when the tree's own version
+  // is genuinely unavailable in the index.
   const treeArtifact = fromTree(resolvedMap) ?? fromTree(declaredMap);
   if (treeArtifact) return treeArtifact;
 
