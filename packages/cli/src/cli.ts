@@ -15,6 +15,7 @@ import * as refreshIndex from './commands/refresh-index.js';
 import * as sync from './commands/sync.js';
 import * as info from './commands/info.js';
 import * as projectContext from './commands/project-context.js';
+import * as serve from './commands/serve.js';
 import * as stats from './commands/stats.js';
 import * as listClasses from './commands/list-classes.js';
 import * as getResource from './commands/get-resource.js';
@@ -174,6 +175,13 @@ program
   .action(async (projectPath?: string) => {
     const globalOpts = getGlobalOpts();
     await projectContext.run(projectPath ?? process.cwd(), globalOpts);
+  });
+
+program
+  .command('serve')
+  .description('Answer explore and project-context requests read from stdin, one JSON object per line, with one JSON line each on stdout, until stdin ends. For tools that ask many questions in a row.')
+  .action(async () => {
+    await serve.run();
   });
 
 program

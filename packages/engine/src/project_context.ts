@@ -164,6 +164,21 @@ export async function getProjectContext(rootPath: string): Promise<ProjectContex
   return ctx;
 }
 
+/**
+ * The project context once the dependency tree being resolved for it, if any,
+ * is done: the resolved view, or the declared one with `resolveError` when the
+ * resolution failed. A long-lived process asks this before the queries that
+ * pin versions, as a one-shot command gets the resolved view on the next run
+ * because it waits for the resolution before it exits.
+ */
+export async function getSettledProjectContext(rootPath: string): Promise<ProjectContext> {
+  const ctx = await getProjectContext(rootPath);
+  if (!ctx.buildFile) return ctx;
+  const inFlight = resolutionInFlight.get(ctx.buildFile);
+  if (inFlight) await inFlight;
+  return memoryCache.get(ctx.buildFile) ?? ctx;
+}
+
 // ---------------------------------------------------------------------------
 // Build file detection (walk up)
 // ---------------------------------------------------------------------------
