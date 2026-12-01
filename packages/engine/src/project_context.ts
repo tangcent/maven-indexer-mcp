@@ -525,21 +525,27 @@ async function runDependencyTree(
   }
 }
 
-/** Spawns a child process with a hard timeout. Resolves stdout/stderr/exitCode. */
-function spawnWithTimeout(
+/**
+ * Spawns a child process with a hard timeout. Resolves stdout/stderr/exitCode.
+ *
+ * At the timeout it rejects at once: the build tool the command starts
+ * inherits the output pipes, and waiting for them to close would wait for that
+ * process, however long it runs.
+ */
+export function spawnWithTimeout(
   cmd: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return new Promise((resolve, reject) => {
+    const isWindows = process.platform === 'win32';
     let child: ReturnType<typeof spawn>;
     try {
       // Windows note: `mvn`/`gradle` are batch wrappers (mvn.cmd / gradlew.bat).
       // Node cannot spawn those directly (ENOENT) without going through cmd.exe.
       // `cmd` and `args` here are fixed constants (no user input), so enabling
       // the shell introduces no injection surface.
-      const isWindows = process.platform === 'win32';
       child = spawn(cmd, args, {
         cwd,
         detached: false,
@@ -553,11 +559,16 @@ function spawnWithTimeout(
 
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
+    let settled = false;
 
     const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      settled = true;
+      killTree(child, isWindows);
+      // Stop reading, and let the process exit without waiting for the child.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      reject(new Error(`Process timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout?.on('data', (data: Buffer) => { stdout += data.toString(); });
@@ -565,17 +576,40 @@ function spawnWithTimeout(
 
     child.on('error', (err: Error) => {
       clearTimeout(timer);
+      if (settled) return;
+      settled = true;
       reject(err);
     });
 
     child.on('close', (code: number | null) => {
       clearTimeout(timer);
-      if (timedOut) {
-        reject(new Error(`Process timed out after ${timeoutMs}ms`));
-      } else {
-        resolve({ stdout, stderr, exitCode: code });
-      }
+      if (settled) return;
+      settled = true;
+      resolve({ stdout, stderr, exitCode: code });
     });
+  });
+}
+
+/**
+ * Ends a timed-out child. On Windows the child is cmd.exe, and killing it
+ * leaves the build tool it started (mvn.cmd → java) running, so the whole tree
+ * is ended. Elsewhere the command is the build tool's own script, which execs
+ * java in its place.
+ */
+function killTree(child: ReturnType<typeof spawn>, isWindows: boolean): void {
+  const killChild = () => {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  };
+  if (!isWindows || child.pid === undefined) {
+    killChild();
+    return;
+  }
+  // Not spawnSync: taskkill can take seconds on a busy machine, and a
+  // long-running server would stop answering meanwhile.
+  const taskkill = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  taskkill.on('error', killChild);
+  taskkill.on('exit', (code) => {
+    if (code !== 0) killChild();
   });
 }
 
