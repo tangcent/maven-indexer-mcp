@@ -658,12 +658,24 @@ async function readSidecar(buildFile: string, expectedMtime: number): Promise<Pr
     const parsed = JSON.parse(content) as ProjectContext;
     // Cache hit only if the build-file mtime matches (Layer 2 invalidation law)
     if (parsed.buildFileMtime === expectedMtime) {
-      return parsed;
+      return withCoordinatesReadAgain(parsed);
     }
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The resolved coordinates of a sidecar, read again from the raw output kept
+ * next to them, so a sidecar written by an older parser does not serve what
+ * that parser misread until the build file changes. An output cut to
+ * `MAX_RAW_TEXT_CHARS` keeps the coordinates read from it in full.
+ */
+function withCoordinatesReadAgain(ctx: ProjectContext): ProjectContext {
+  const rawText = ctx.resolved?.rawText;
+  if (!ctx.resolved || !rawText || rawText.length > MAX_RAW_TEXT_CHARS || ctx.kind === 'none') return ctx;
+  return { ...ctx, resolved: { ...ctx.resolved, coordinates: parseDependencyTreeOutput(rawText, ctx.kind) } };
 }
 
 /**

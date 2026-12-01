@@ -1,5 +1,15 @@
-import { describe, it, expect } from 'vitest';
-import { parseDependencyTreeOutput } from '../packages/engine/src/project_context.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import { parseDependencyTreeOutput, getProjectContext } from '../packages/engine/src/project_context.js';
+
+const SIDECAR_DIR = path.join(os.homedir(), '.maven-indexer-mcp', 'projects');
+
+function sidecarPathFor(buildFile: string): string {
+  return path.join(SIDECAR_DIR, `${crypto.createHash('sha256').update(buildFile).digest('hex')}.json`);
+}
 
 /**
  * The resolved view is read from `mvn dependency:tree`, which writes each node
@@ -99,5 +109,88 @@ describe('parseDependencyTreeOutput', () => {
         { groupId: 'org.z', artifactId: 'nested', version: '3.0', scope: undefined },
       ]);
     });
+  });
+});
+
+/**
+ * A sidecar keeps the raw output of the tree command next to the coordinates
+ * read from it, so a sidecar written by an older parser is read again with the
+ * current one instead of serving what the older one misread until the build
+ * file changes.
+ */
+describe('a cached resolved tree', () => {
+  let tmpDir: string;
+  const written: string[] = [];
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tree-sidecar-'));
+  });
+
+  afterEach(() => {
+    for (const file of written.splice(0)) {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  /** A project whose sidecar holds `coordinates` read from `rawText`. */
+  function cachedProject(name: string, buildFileName: string, kind: 'maven' | 'gradle', coordinates: object[], rawText: string): string {
+    const dir = path.join(tmpDir, name);
+    fs.mkdirSync(dir);
+    const buildFile = path.join(dir, buildFileName);
+    fs.writeFileSync(buildFile, kind === 'maven' ? '<project><groupId>com.example</groupId><artifactId>app</artifactId><version>1.0.0</version></project>' : "plugins { id 'java' }\n");
+    fs.mkdirSync(SIDECAR_DIR, { recursive: true });
+    const sidecar = sidecarPathFor(buildFile);
+    written.push(sidecar);
+    fs.writeFileSync(sidecar, JSON.stringify({
+      kind,
+      buildFile,
+      buildFileMtime: fs.statSync(buildFile).mtimeMs,
+      declared: [],
+      tree: 'resolved',
+      resolved: { coordinates, rawText },
+      lastResolveAttempt: Date.now(),
+    }));
+    return dir;
+  }
+
+  it('is read again from its raw output', async () => {
+    const raw = [
+      '[INFO] com.example:app:jar:1.0.0',
+      '[INFO] +- com.example:sdk:jar:jdk11:2026.10.27:compile',
+      '[INFO] \\- org.w:last:jar:6.0:compile',
+    ].join('\n');
+    // What the parser before the fix stored: the classifier as the version, and no last child.
+    const stale = [
+      { groupId: 'com.example', artifactId: 'app', version: '1.0.0' },
+      { groupId: 'com.example', artifactId: 'sdk', version: 'jdk11', scope: '2026.10.27' },
+    ];
+    const ctx = await getProjectContext(cachedProject('maven', 'pom.xml', 'maven', stale, raw));
+    expect(ctx.tree).toBe('resolved');
+    expect(ctx.resolved?.coordinates).toEqual([
+      { groupId: 'com.example', artifactId: 'app', version: '1.0.0', scope: undefined },
+      { groupId: 'com.example', artifactId: 'sdk', version: '2026.10.27', scope: 'compile' },
+      { groupId: 'org.w', artifactId: 'last', version: '6.0', scope: 'compile' },
+    ]);
+  });
+
+  it('is read again with the parser of its build tool', async () => {
+    const raw = ['+--- org.x:lib:1.2.3', '\\--- org.z:last:3.0'].join('\n');
+    const ctx = await getProjectContext(cachedProject('gradle', 'build.gradle', 'gradle', [{ groupId: 'org.x', artifactId: 'lib', version: '1.2.3' }], raw));
+    expect(ctx.resolved?.coordinates.map(c => `${c.artifactId}:${c.version}`)).toEqual(['lib:1.2.3', 'last:3.0']);
+  });
+
+  it('keeps its coordinates when it has no raw output', async () => {
+    const kept = [{ groupId: 'org.x', artifactId: 'lib', version: '1.0.0' }];
+    const ctx = await getProjectContext(cachedProject('no-raw', 'pom.xml', 'maven', kept, ''));
+    expect(ctx.resolved?.coordinates).toEqual(kept);
+  });
+
+  it('keeps its coordinates when the raw output was cut short', async () => {
+    // The coordinates were read from the whole output; the sidecar keeps 200,000 characters of it.
+    const kept = [{ groupId: 'org.x', artifactId: 'lib', version: '1.0.0' }, { groupId: 'org.y', artifactId: 'late', version: '2.0.0' }];
+    const raw = '[INFO] +- org.x:lib:jar:1.0.0:compile\n'.padEnd(200_000, ' ') + '\n... (truncated 5000 chars, raw output exceeds 200000 chars)';
+    const ctx = await getProjectContext(cachedProject('cut', 'pom.xml', 'maven', kept, raw));
+    expect(ctx.resolved?.coordinates).toEqual(kept);
   });
 });
