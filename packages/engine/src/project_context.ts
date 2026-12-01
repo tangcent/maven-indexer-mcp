@@ -311,19 +311,44 @@ function parseGradleBuildFile(buildFile: string): GradleParseResult {
 // Dependency tree output parsing (resolved view)
 // ---------------------------------------------------------------------------
 
+/** Maven dependency scopes; Maven 4 adds compile-only, test-only and test-runtime. */
+const MAVEN_SCOPES = new Set([
+  'compile', 'provided', 'runtime', 'test', 'system', 'import',
+  'compile-only', 'test-only', 'test-runtime',
+]);
+
+/**
+ * The version and scope of a node of `mvn dependency:tree`, which reads
+ * `groupId:artifactId:type[:classifier]:version[:scope]`: only the root has no
+ * scope, and the type may be any (`test-jar`, `ejb-client`, ...).
+ */
+function mavenVersionAndScope(parts: string[]): { version?: string; scope?: string } {
+  switch (parts.length) {
+    case 4:
+      return { version: parts[3] };
+    case 5:
+      return MAVEN_SCOPES.has(parts[4]) ? { version: parts[3], scope: parts[4] } : { version: parts[4] };
+    case 6:
+      return { version: parts[4], scope: parts[5] };
+    default:
+      return {};
+  }
+}
+
 /**
  * Parses the output of `mvn dependency:tree` / `gradle dependencies` into a
  * flat list of resolved coordinates. Deduplicates by `g:a`, keeping the first
  * occurrence (resolved version).
  */
-function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): ProjectDep[] {
+export function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): ProjectDep[] {
   const coords = new Map<string, ProjectDep>();
 
   for (const rawLine of output.split('\n')) {
     // Strip [INFO]/[WARNING]/[ERROR] prefixes (Maven)
     let line = rawLine.replace(/^\s*\[[A-Z]+\]\s*/, '');
-    // Strip tree-drawing characters (+- | \ and tabs).
-    line = line.replace(/^[+\-| \t]+/, '').trim();
+    // Strip tree-drawing characters (+- | \ and tabs). The last child of a node
+    // is drawn with a backslash: `\- ` (Maven), `\--- ` (Gradle).
+    line = line.replace(/^[+\-|\\ \t]+/, '').trim();
     if (!line) continue;
 
     // Handle Gradle version mediation: "g:a:v -> v2" (resolved version is v2)
@@ -365,7 +390,9 @@ function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): Pr
     let version: string | undefined;
     let scope: string | undefined;
 
-    if (parts.length >= 5) {
+    if (kind === 'maven' && parts.length >= 4) {
+      ({ version, scope } = mavenVersionAndScope(parts));
+    } else if (parts.length >= 5) {
       // g:a:type:v:scope (Maven) or g:a:type:v:scope:other
       if (KNOWN_PACKAGING_TYPES.has(parts[2].toLowerCase())) {
         version = parts[3];
