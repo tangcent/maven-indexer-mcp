@@ -784,9 +784,7 @@ async function resolveClassEntry(
     return tryResolve(pinnedArtifact, clsName, clsName, wantsSource, wantsSignatures, 'explicit');
   }
 
-  // Search for the class
-  const matches = indexer.searchClass(clsName);
-  const exactMatch = matches.find(m => m.className === clsName);
+  const exactMatch = indexer.findClass(clsName);
 
   if (exactMatch) {
     const lookupExact = (g: string, a: string, v: string) => indexer.getArtifactByCoordinate(g, a, v);
@@ -815,24 +813,16 @@ async function resolveClassEntry(
   }
 
   // Try inner class resolution: com.pkg.Outer.Inner -> com.pkg.Outer$Inner
-  const parts = clsName.split('.');
-  for (let i = parts.length - 1; i > 0; i--) {
-    const candidate = parts.slice(0, i).join('.');
-    const candidateMatches = indexer.searchClass(candidate);
-    const candidateExact = candidateMatches.find(m => m.className === candidate);
-    if (!candidateExact) continue;
-
+  for (const enclosing of indexer.findEnclosingClasses(clsName)) {
     const lookupExact = (g: string, a: string, v: string) => indexer.getArtifactByCoordinate(g, a, v);
-    const pinnedByCoord = pickPinnedArtifact(candidateExact.artifacts, pins);
-    const projectPinned = pickProjectArtifact(candidateExact.artifacts, projectContext, lookupExact);
+    const pinnedByCoord = pickPinnedArtifact(enclosing.artifacts, pins);
+    const projectPinned = pickProjectArtifact(enclosing.artifacts, projectContext, lookupExact);
     const bestArt = pinnedByCoord
       ?? projectPinned
-      ?? await ArtifactResolver.resolveBestArtifact(candidateExact.artifacts);
+      ?? await ArtifactResolver.resolveBestArtifact(enclosing.artifacts);
     if (!bestArt) continue;
 
-    // Resolve with inner-class $ notation
-    const innerPart = parts.slice(i).join('$');
-    const resolvedName = `${candidate}$${innerPart}`;
+    const resolvedName = enclosing.resolvedName;
     const hit = await tryResolve(
       bestArt,
       resolvedName,

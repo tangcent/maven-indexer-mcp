@@ -18,7 +18,7 @@ import {
     selectMainJar,
     EXCLUDED_CLASSIFIERS,
 } from './path_helpers.js';
-import { escapeLike, likeContains, buildFtsQuery, compileUserRegex } from './sql_helpers.js';
+import { escapeLike, likeContains, buildFtsQuery, quoteFtsPhrase, compileUserRegex } from './sql_helpers.js';
 import { resolveDbPath } from './constants.js';
 import { acquireIndexLock, IndexLock } from './index_lock.js';
 import { pruneArtifacts } from './artifact_pruning.js';
@@ -55,6 +55,21 @@ interface ClassRow {
     has_source: number;
     layout?: string | null;
 }
+
+/** Selects `ClassRow`s: a class with the artifact that holds it. */
+const CLASS_ROW_SELECT = `
+            SELECT c.class_name,
+                   c.simple_name,
+                   a.id,
+                   a.group_id,
+                   a.artifact_id,
+                   a.version,
+                   a.abspath,
+                   a.has_source,
+                   a.layout
+            FROM classes_fts c
+                     JOIN artifacts a ON c.artifact_id = a.id
+        `;
 
 interface ResourceRow {
     path: string;
@@ -1429,19 +1444,7 @@ export class Indexer {
     ): { className: string, artifacts: Artifact[] }[] {
         const db = DB.getInstance();
 
-        const selectCols = `
-            SELECT c.class_name,
-                   c.simple_name,
-                   a.id,
-                   a.group_id,
-                   a.artifact_id,
-                   a.version,
-                   a.abspath,
-                   a.has_source,
-                   a.layout
-            FROM classes_fts c
-                     JOIN artifacts a ON c.artifact_id = a.id
-        `;
+        const selectCols = CLASS_ROW_SELECT;
 
         try {
             let rows: ClassRow[] = [];
@@ -1540,6 +1543,66 @@ export class Indexer {
 
         } catch (e) {
             console.error(`searchClass failed (pattern=${JSON.stringify(classNamePattern)})`, e);
+            return [];
+        }
+    }
+
+    /**
+     * The class named exactly `className`, with the artifacts that hold it, or
+     * undefined. It answers what `searchClass` answers once filtered to that
+     * name, artifacts in the same order, without ranking a full-text match: the
+     * trigram index narrows the rows to the classes whose simple name contains
+     * the last segment of the name, and only the rows of the name itself are kept.
+     */
+    public findClass(className: string): { className: string, artifacts: Artifact[] } | undefined {
+        const db = DB.getInstance();
+        const simpleName = className.slice(className.lastIndexOf('.') + 1);
+        try {
+            // A trigram phrase needs three characters; a shorter simple name is
+            // matched by comparing every name.
+            const rows = [...simpleName].length >= 3
+                ? db.prepare(`${CLASS_ROW_SELECT} WHERE c.classes_fts MATCH ? AND c.class_name = ? ORDER BY c.rowid`)
+                    .all(`simple_name : ${quoteFtsPhrase(simpleName)}`, className)
+                : db.prepare(`${CLASS_ROW_SELECT} WHERE c.class_name = ? ORDER BY c.rowid`)
+                    .all(className);
+            return this.groupByArtifact(rows as ClassRow[])[0];
+        } catch (e) {
+            console.error(`findClass failed (name=${JSON.stringify(className)})`, e);
+            return undefined;
+        }
+    }
+
+    /**
+     * The indexed classes `className` may be nested in, longest name first, each
+     * with the binary name of the nested class: `com.pkg.Outer$Inner` for
+     * `com.pkg.Outer.Inner`. The index holds top-level classes only, so a nested
+     * class is read from the artifact of the class that declares it. Every
+     * prefix of the name is looked up in one pass.
+     */
+    public findEnclosingClasses(className: string): { className: string, artifacts: Artifact[], resolvedName: string }[] {
+        const parts = className.split('.');
+        const prefixes: string[] = [];
+        for (let i = parts.length - 1; i > 0; i--) {
+            prefixes.push(parts.slice(0, i).join('.'));
+        }
+        if (prefixes.length === 0) return [];
+
+        const db = DB.getInstance();
+        try {
+            const placeholders = prefixes.map(() => '?').join(', ');
+            const rows = db.prepare(`${CLASS_ROW_SELECT} WHERE c.class_name IN (${placeholders}) ORDER BY c.rowid`)
+                .all(...prefixes) as ClassRow[];
+            const byName = new Map(this.groupByArtifact(rows).map(m => [m.className, m.artifacts]));
+            const found: { className: string, artifacts: Artifact[], resolvedName: string }[] = [];
+            for (const prefix of prefixes) {
+                const artifacts = byName.get(prefix);
+                if (!artifacts) continue;
+                const nested = className.slice(prefix.length + 1).split('.').join('$');
+                found.push({ className: prefix, artifacts, resolvedName: `${prefix}$${nested}` });
+            }
+            return found;
+        } catch (e) {
+            console.error(`findEnclosingClasses failed (name=${JSON.stringify(className)})`, e);
             return [];
         }
     }

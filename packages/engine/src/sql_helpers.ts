@@ -19,8 +19,13 @@ export function likeContains(s: string): string {
  * yields `""` (matches nothing — caller should handle empty input).
  */
 export function buildFtsQuery(pattern: string): string {
-    const tokens = pattern.trim().split(/\s+/).filter(Boolean).map(t => `"${t.replace(/"/g, '""')}"`);
+    const tokens = pattern.trim().split(/\s+/).filter(Boolean).map(quoteFtsPhrase);
     return tokens.length ? tokens.join(' OR ') : '""';
+}
+
+/** Quotes a string as one FTS5 phrase, doubling the double-quotes inside it. */
+export function quoteFtsPhrase(s: string): string {
+    return `"${s.replace(/"/g, '""')}"`;
 }
 
 /** Maximum regex length accepted from user input (defense against ReDoS). */

@@ -266,35 +266,23 @@ maybeRegister('get_class',
               }
           } else {
               // Auto-resolve artifact if coordinate is missing
-              const matches = indexer.searchClass(clsName);
-              // Find exact match for class name
-              const exactMatch = matches.find(m => m.className === clsName);
+              const exactMatch = indexer.findClass(clsName);
 
               if (!exactMatch) {
                    // Try inner class resolution: com.pkg.Outer.Inner -> find com.pkg.Outer
                    // Java inner classes use $ in bytecode but . in user-facing names
-                   const parts = clsName.split('.');
-                   let innerClassMatch: typeof matches[0] | undefined;
-                   for (let i = parts.length - 1; i > 0; i--) {
-                       const candidate = parts.slice(0, i).join('.');
-                       const candidateMatches = indexer.searchClass(candidate);
-                       const candidateExact = candidateMatches.find(m => m.className === candidate);
-                       if (candidateExact) {
-                           // Found the outer class, use $ notation for inner class
-                           const innerPart = parts.slice(i).join('$');
-                           resolvedClassName = candidate + '$' + innerPart;
-                           innerClassMatch = candidateExact;
-                           break;
-                       }
-                   }
+                   const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
 
                    if (!innerClassMatch) {
+                       const matches = indexer.searchClass(clsName);
                        if (matches.length > 0) {
                            const suggestions = matches.map(m => `- ${m.className}`).join("\n");
                            return { text: `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}`, isError: true };
                        }
                        return { text: `Class '${clsName}' not found in the index. Try 'search_classes' with a keyword if you are unsure of the full name.`, isError: true };
                    }
+                   // Found the outer class, use $ notation for inner class
+                   resolvedClassName = innerClassMatch.resolvedName;
                    // Use the outer class's artifact but decompile the inner class
                    const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
                    if (!bestArt) {

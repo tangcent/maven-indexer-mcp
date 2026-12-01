@@ -51,8 +51,7 @@ export async function run(className: string, opts: TraceOpts): Promise<void> {
     let classResult: TraceClassResult | null = null;
     let status: 'found' | 'not_found' = 'not_found';
 
-    const matches = indexer.searchClass(resolvedName);
-    const exactMatch = matches.find((m: any) => m.className === resolvedName);
+    const exactMatch = indexer.findClass(resolvedName);
 
     if (exactMatch) {
         const bestArtifact = await ArtifactResolver.resolveBestArtifact(exactMatch.artifacts);
