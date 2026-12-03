@@ -60,32 +60,20 @@ async function resolveOne(
       return `Artifact ${coord} not found in index.`;
     }
   } else {
-    const matches = indexer.searchClass(clsName);
-    const exactMatch = matches.find(m => m.className === clsName);
+    const exactMatch = indexer.findClass(clsName);
 
     if (!exactMatch) {
       // Try inner class resolution
-      const parts = clsName.split('.');
-      let innerClassMatch: typeof matches[0] | undefined;
-      for (let i = parts.length - 1; i > 0; i--) {
-        const candidate = parts.slice(0, i).join('.');
-        const candidateMatches = indexer.searchClass(candidate);
-        const candidateExact = candidateMatches.find(m => m.className === candidate);
-        if (candidateExact) {
-          const innerPart = parts.slice(i).join('$');
-          resolvedClassName = candidate + '$' + innerPart;
-          innerClassMatch = candidateExact;
-          break;
-        }
-      }
-
+      const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
       if (!innerClassMatch) {
+        const matches = indexer.searchClass(clsName);
         if (matches.length > 0) {
           const suggestions = matches.map(m => `- ${m.className}`).join('\n');
           return `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}`;
         }
         return `Class '${clsName}' not found in the index. Try 'search-classes' with a keyword if you are unsure of the full name.`;
       }
+      resolvedClassName = innerClassMatch.resolvedName;
 
       const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
       if (!bestArt) {
@@ -111,7 +99,7 @@ async function resolveOne(
     if (artifact.hasSource) {
       const sourceJarPath = resolveSourcesJar(artifact);
       try {
-        detail = await SourceParser.getClassDetail(sourceJarPath, resolvedClassName, type);
+        detail = await SourceParser.getClassDetail(sourceJarPath, resolvedClassName, type, resolveMainJar(artifact));
       } catch (e: any) {
         lastError = e.message;
       }

@@ -68,6 +68,29 @@ public class E2EUtils {
     fs.rmSync(srcDir, { recursive: true, force: true });
 }
 
+/**
+ * An artifact whose sources JAR keeps its Kotlin file under a directory named
+ * after the whole package (`com.example.kt/KtModel.kt`), which Kotlin allows.
+ */
+function createMisplacedSourceArtifact() {
+    const artifactDir = path.join(TEST_REPO_DIR, 'com/example/e2e-kt/1.0.0');
+    fs.mkdirSync(artifactDir, { recursive: true });
+
+    const srcDir = path.join(TEST_REPO_DIR, 'src_kt_tmp');
+    fs.mkdirSync(path.join(srcDir, 'java/com/example/kt'), { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'java/com/example/kt/KtModel.java'), 'package com.example.kt;\npublic class KtModel {}\n');
+    execSync(`javac -d ${path.join(srcDir, 'classes')} ${path.join(srcDir, 'java/com/example/kt/KtModel.java')}`);
+    execSync(`jar -cf ${path.join(artifactDir, 'e2e-kt-1.0.0.jar')} -C ${path.join(srcDir, 'classes')} .`);
+
+    fs.mkdirSync(path.join(srcDir, 'sources/com.example.kt'), { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'sources/com.example.kt/KtModel.kt'), 'package com.example.kt\n\ndata class KtModel(val name: String)\n');
+    execSync(`jar -cf ${path.join(artifactDir, 'e2e-kt-1.0.0-sources.jar')} -C ${path.join(srcDir, 'sources')} .`);
+
+    fs.writeFileSync(path.join(artifactDir, 'e2e-kt-1.0.0.pom'),
+        '<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>e2e-kt</artifactId><version>1.0.0</version></project>');
+    fs.rmSync(srcDir, { recursive: true, force: true });
+}
+
 describe('MCP Server E2E', () => {
     let server: ChildProcess;
     let requestId = 1;
@@ -79,6 +102,7 @@ describe('MCP Server E2E', () => {
 
         // Setup Repo
         createTestArtifact();
+        createMisplacedSourceArtifact();
     });
 
     afterAll(async () => {
@@ -195,6 +219,15 @@ describe('MCP Server E2E', () => {
         });
 
         expect(detailsResult.content[0].text).toContain("public String hello(String name)");
+
+        // Test 3: Source kept away from its package path in the sources JAR
+        const ktResult = await sendRequest("tools/call", {
+            name: "get_class",
+            arguments: { className: "com.example.kt.KtModel", type: "source" }
+        });
+        const ktText = ktResult.content[0].text;
+        expect(ktText).toContain("data class KtModel(val name: String)");
+        expect(ktText).not.toContain("decompiled");
     }, 180000); // 180s: this case runs `npm run build` itself, and that has to share
                 // the machine with the rest of the suite (same as batch.test.ts).
 });

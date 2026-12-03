@@ -7,6 +7,8 @@ export interface ClassInfo {
     interfaces: string[];
     methods?: string[];
     callEdges?: CallEdge[];
+    /** The file the class was compiled from (`Foo.java`, `Models.kt`), from its SourceFile attribute. */
+    sourceFile?: string;
 }
 
 /** Thrown when the constant pool contains an unrecognized tag. */
@@ -184,12 +186,25 @@ export class ClassParser {
             }
         }
 
+        // Class attributes: only SourceFile is kept.
+        let sourceFile: string | undefined;
+        const classAttributesCount = this.offset + 2 <= this.buffer.length ? this.readU2() : 0;
+        for (let i = 0; i < classAttributesCount && this.offset + 6 <= this.buffer.length; i++) {
+            const attrNameIndex = this.readU2();
+            const attributeLength = this.readU4();
+            if (attributeLength === 2 && this.offset + 2 <= this.buffer.length && this.getUtf8(attrNameIndex) === 'SourceFile') {
+                sourceFile = this.getUtf8(this.buffer.readUInt16BE(this.offset));
+            }
+            this.offset += attributeLength;
+        }
+
         return {
             className: dottedClassName,
             superClass: superClass ? superClass.replace(/\//g, '.') : undefined,
             interfaces: interfaces.map(i => i.replace(/\//g, '.')),
             methods,
             callEdges: callGraphEnabled ? callEdges : undefined,
+            sourceFile,
         };
     }
 

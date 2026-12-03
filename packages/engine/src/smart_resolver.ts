@@ -35,10 +35,7 @@ export async function resolve(simpleName: string, basePath: string): Promise<str
     const indexer = Indexer.getInstance();
     await indexer.index({ groupIdPrefix: topPackage, quickScan: true });
 
-    const results = indexer.searchClass(fqn);
-    const exact = results.find(r => r.className === fqn);
-
-    if (exact) {
+    if (indexer.findClass(fqn)) {
       return fqn;
     }
 

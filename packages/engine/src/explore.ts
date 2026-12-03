@@ -198,12 +198,12 @@ function hasPinningData(ctx?: ProjectContext): boolean {
  * artifacts whose `groupId:artifactId` appears in the project's dependency tree.
  * The resolved-tree version wins over the declared-tree version (Req 3.2).
  *
- * `searchClass` collapses versions per groupId:artifactId, so the version the
- * project actually declares is often absent from `artifacts`. `lookupExact`
+ * The class lookup collapses versions per groupId:artifactId, so the version the
+ * project actually uses is often absent from `artifacts`. `lookupExact`
  * lets us ask the index for that exact `g:a:v` instead of silently settling for
  * whatever version happened to survive de-duplication.
  */
-function pickProjectArtifact(
+export function pickProjectArtifact(
   artifacts: Artifact[],
   projectContext?: ProjectContext,
   lookupExact?: (groupId: string, artifactId: string, version: string) => Artifact | undefined,
@@ -239,27 +239,18 @@ function pickProjectArtifact(
 
   if (matching.length === 0) return undefined;
 
-  // Prefer the artifact whose version matches the resolved tree's version (Req 3.2)
-  for (const a of matching) {
-    const treeVersion = resolvedMap.get(`${a.groupId}:${a.artifactId}`);
-    if (treeVersion && a.version === treeVersion) {
-      return a;
-    }
-  }
-
-  // Then prefer the artifact whose version matches the declared tree's version
-  for (const a of matching) {
-    const treeVersion = declaredMap.get(`${a.groupId}:${a.artifactId}`);
-    if (treeVersion && a.version === treeVersion) {
-      return a;
-    }
-  }
-
-  // Only fall back to "whatever version we found" when the tree's own version
-  // is genuinely unavailable in the index. The exact lookup is limited to the
-  // artifacts that hold the class: any other dependency in the tree (the
-  // project itself, a sibling library) cannot serve it.
+  // The version of a tree: the candidate of that version, else that version
+  // looked up exactly, as the candidates hold one version per artifact. The
+  // resolved tree is tried in full before the declared one (Req 3.2), so a
+  // listed declared version does not win over a resolved one that is indexed.
+  // The exact lookup is limited to the artifacts that hold the class: any
+  // other dependency in the tree (the project itself, a sibling library)
+  // cannot serve it.
   const fromTree = (map: Map<string, string>): Artifact | undefined => {
+    for (const a of matching) {
+      const version = map.get(`${a.groupId}:${a.artifactId}`);
+      if (version && a.version === version) return a;
+    }
     if (!lookupExact) return undefined;
     for (const a of matching) {
       const version = map.get(`${a.groupId}:${a.artifactId}`);
@@ -269,6 +260,8 @@ function pickProjectArtifact(
     }
     return undefined;
   };
+  // Only fall back to "whatever version we found" when the tree's own version
+  // is genuinely unavailable in the index.
   const treeArtifact = fromTree(resolvedMap) ?? fromTree(declaredMap);
   if (treeArtifact) return treeArtifact;
 
@@ -784,9 +777,7 @@ async function resolveClassEntry(
     return tryResolve(pinnedArtifact, clsName, clsName, wantsSource, wantsSignatures, 'explicit');
   }
 
-  // Search for the class
-  const matches = indexer.searchClass(clsName);
-  const exactMatch = matches.find(m => m.className === clsName);
+  const exactMatch = indexer.findClass(clsName);
 
   if (exactMatch) {
     const lookupExact = (g: string, a: string, v: string) => indexer.getArtifactByCoordinate(g, a, v);
@@ -815,24 +806,16 @@ async function resolveClassEntry(
   }
 
   // Try inner class resolution: com.pkg.Outer.Inner -> com.pkg.Outer$Inner
-  const parts = clsName.split('.');
-  for (let i = parts.length - 1; i > 0; i--) {
-    const candidate = parts.slice(0, i).join('.');
-    const candidateMatches = indexer.searchClass(candidate);
-    const candidateExact = candidateMatches.find(m => m.className === candidate);
-    if (!candidateExact) continue;
-
+  for (const enclosing of indexer.findEnclosingClasses(clsName)) {
     const lookupExact = (g: string, a: string, v: string) => indexer.getArtifactByCoordinate(g, a, v);
-    const pinnedByCoord = pickPinnedArtifact(candidateExact.artifacts, pins);
-    const projectPinned = pickProjectArtifact(candidateExact.artifacts, projectContext, lookupExact);
+    const pinnedByCoord = pickPinnedArtifact(enclosing.artifacts, pins);
+    const projectPinned = pickProjectArtifact(enclosing.artifacts, projectContext, lookupExact);
     const bestArt = pinnedByCoord
       ?? projectPinned
-      ?? await ArtifactResolver.resolveBestArtifact(candidateExact.artifacts);
+      ?? await ArtifactResolver.resolveBestArtifact(enclosing.artifacts);
     if (!bestArt) continue;
 
-    // Resolve with inner-class $ notation
-    const innerPart = parts.slice(i).join('$');
-    const resolvedName = `${candidate}$${innerPart}`;
+    const resolvedName = enclosing.resolvedName;
     const hit = await tryResolve(
       bestArt,
       resolvedName,
@@ -859,7 +842,7 @@ async function resolveClassDetail(
   if (wantsSource && artifact.hasSource) {
     const sourceJarPath = resolveSourcesJar(artifact);
     try {
-      const detail = await SourceParser.getClassDetail(sourceJarPath, resolvedName, 'source');
+      const detail = await SourceParser.getClassDetail(sourceJarPath, resolvedName, 'source', resolveMainJar(artifact));
       if (detail && detail.source) {
         return {
           className: detail.className ?? displayName,

@@ -210,4 +210,36 @@ describe('project context', () => {
       }
     }
   });
+
+  it('pins to the version of the resolved tree over the declared one, whichever the index lists', async () => {
+    // Both versions are indexed and the class search lists one of them. One of
+    // the two projects declares the listed version and resolves the other.
+    for (const [declared, resolved] of [['1.0.0', '2.0.0'], ['2.0.0', '1.0.0']]) {
+      const dir = path.join(projectDir, `declares-${declared}`);
+      fs.mkdirSync(dir);
+      const pomPath = path.join(dir, 'pom.xml');
+      fs.writeFileSync(pomPath, '<project><groupId>com.example</groupId><artifactId>demo</artifactId><version>1.0.0</version></project>');
+      // The resolved view as `mvn dependency:tree` would have left it.
+      const target = (version: string) => ({ groupId: 'com.example', artifactId: 'target-lib', version });
+      fs.mkdirSync(SIDECAR_DIR, { recursive: true });
+      fs.writeFileSync(sidecarPathFor(pomPath), JSON.stringify({
+        kind: 'maven',
+        buildFile: pomPath,
+        buildFileMtime: fs.statSync(pomPath).mtimeMs,
+        declared: [target(declared)],
+        tree: 'resolved',
+        resolved: { coordinates: [target(resolved)], rawText: '' },
+        lastResolveAttempt: Date.now(),
+      }));
+      try {
+        const pinned = await explore({ identifiers: ['com.example.Target'], projectPath: dir });
+        expect(pinned._meta.resolved['com.example.Target']).toEqual({
+          artifact: `com.example:target-lib:${resolved}`,
+          policy: 'project-pinned',
+        });
+      } finally {
+        fs.unlinkSync(sidecarPathFor(pomPath));
+      }
+    }
+  });
 });
