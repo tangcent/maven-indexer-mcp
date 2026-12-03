@@ -4,6 +4,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import os from 'os';
 import { Indexer, Config, DB, getProjectContext, explore } from '@maven-indexer/engine';
+import { readBuildInputs } from '../packages/engine/src/project_context.js';
 import { buildArtifact, createTempWorkspace } from './helpers/fixture.js';
 
 const SIDECAR_DIR = path.join(os.homedir(), '.maven-indexer-mcp', 'projects');
@@ -226,6 +227,7 @@ describe('project context', () => {
         kind: 'maven',
         buildFile: pomPath,
         buildFileMtime: fs.statSync(pomPath).mtimeMs,
+        buildInputs: await readBuildInputs(pomPath, 'maven'),
         declared: [target(declared)],
         tree: 'resolved',
         resolved: { coordinates: [target(resolved)], rawText: '' },

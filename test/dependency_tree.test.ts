@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
-import { parseDependencyTreeOutput, getProjectContext } from '../packages/engine/src/project_context.js';
+import { parseDependencyTreeOutput, getProjectContext, readBuildInputs } from '../packages/engine/src/project_context.js';
 
 const SIDECAR_DIR = path.join(os.homedir(), '.maven-indexer-mcp', 'projects');
 
@@ -26,6 +26,10 @@ describe('parseDependencyTreeOutput', () => {
       '[INFO]   from pom.xml',
       '[INFO] --------------------------------[ jar ]---------------------------------',
       '[INFO] Downloading from central: https://repo.maven.apache.org/maven2/org/x/lib/1.2.3/lib-1.2.3.pom',
+      '[INFO] Downloading from corp: https://nexus.example.com/repository/public/com/example/merchant-base/2026.12.01-SNAPSHOT/maven-metadata.xml',
+      '[INFO] Downloaded from corp: https://nexus.example.com/repository/public/com/example/merchant-base/2026.12.01-SNAPSHOT/maven-metadata.xml (1.0 kB at 16 kB/s)',
+      '[WARNING] com.example:merchant-base:2026.12.01-SNAPSHOT/maven-metadata.xml failed to transfer from http://0.0.0.0/ during a previous attempt. This failure was cached in the local repository and',
+      '[WARNING] Could not transfer metadata com.example:merchant-base:2026.12.01-SNAPSHOT/maven-metadata.xml from/to maven-default-http-blocker (http://0.0.0.0/): Blocked mirror for repositories: [corp (http://nexus.example.com/repository/public/, default, releases+snapshots)]',
       '[INFO] ',
       '[INFO] --- dependency:3.6.1:tree (default-cli) @ app ---',
       '[INFO] com.example:app:jar:1.0.0',
@@ -35,6 +39,7 @@ describe('parseDependencyTreeOutput', () => {
       '[INFO] +- com.example:core:test-jar:tests:1.0.0:test',
       '[INFO] +- com.example:beans:ejb-client:2.0.0:compile',
       '[INFO] +- com.example:snap:jar:2026.12.01-SNAPSHOT:compile',
+      '[INFO] |  \\- com.example:merchant-base:jar:2026.12.01-SNAPSHOT:compile',
       '[INFO] +- org.z:opt:jar:5.0:compile (optional)',
       '[INFO] \\- org.w:managed:jar:6.0:compile (version managed from 5.0)',
       '[INFO] ',
@@ -56,9 +61,9 @@ describe('parseDependencyTreeOutput', () => {
       expect(find('transitive')).toEqual({ groupId: 'org.y', artifactId: 'transitive', version: '3.4', scope: 'runtime' });
     });
 
-    it('reads the version of a dependency with a classifier, not the classifier', () => {
-      expect(find('sdk')).toEqual({ groupId: 'com.example', artifactId: 'sdk', version: '2026.10.27', scope: 'compile' });
-      expect(find('core')).toEqual({ groupId: 'com.example', artifactId: 'core', version: '1.0.0', scope: 'test' });
+    it('reads the version and the classifier of a dependency with a classifier', () => {
+      expect(find('sdk')).toEqual({ groupId: 'com.example', artifactId: 'sdk', version: '2026.10.27', scope: 'compile', classifier: 'jdk11' });
+      expect(find('core')).toEqual({ groupId: 'com.example', artifactId: 'core', version: '1.0.0', scope: 'test', classifier: 'tests' });
     });
 
     it('reads a dependency of a type it does not list', () => {
@@ -73,7 +78,11 @@ describe('parseDependencyTreeOutput', () => {
 
     it('reads the roots, with or without a classifier', () => {
       expect(find('app')).toEqual({ groupId: 'com.example', artifactId: 'app', version: '1.0.0', scope: undefined });
-      expect(find('module-b')).toEqual({ groupId: 'com.example', artifactId: 'module-b', version: '1.0.0', scope: undefined });
+      expect(find('module-b')).toEqual({ groupId: 'com.example', artifactId: 'module-b', version: '1.0.0', scope: undefined, classifier: 'linux' });
+    });
+
+    it('reads a dependency from its node, not from a log line that names it first', () => {
+      expect(find('merchant-base')).toEqual({ groupId: 'com.example', artifactId: 'merchant-base', version: '2026.12.01-SNAPSHOT', scope: 'compile' });
     });
 
     it('keeps the first version of a dependency two modules resolve', () => {
@@ -83,7 +92,7 @@ describe('parseDependencyTreeOutput', () => {
 
     it('reads nothing else from the build log', () => {
       expect(parsed().map(d => d.artifactId)).toEqual([
-        'app', 'lib', 'transitive', 'sdk', 'core', 'beans', 'snap', 'opt', 'managed', 'module-b', 'only-b',
+        'app', 'lib', 'transitive', 'sdk', 'core', 'beans', 'snap', 'merchant-base', 'opt', 'managed', 'module-b', 'only-b',
       ]);
     });
   });
@@ -107,6 +116,21 @@ describe('parseDependencyTreeOutput', () => {
         { groupId: 'org.x', artifactId: 'lib', version: '1.2.3', scope: undefined },
         { groupId: 'org.y', artifactId: 'mediated', version: '2.0' },
         { groupId: 'org.z', artifactId: 'nested', version: '3.0', scope: undefined },
+      ]);
+    });
+
+    it('reads no coordinate from a URL with a port', () => {
+      const failed = [
+        '+--- org.x:lib:1.2.3',
+        '',
+        '* What went wrong:',
+        "Could not resolve all files for configuration ':runtimeClasspath'.",
+        '> Could not find org.x:missing:1.0.',
+        '  Searched in the following locations:',
+        '    - https://nexus.example.com:8443/repository/public/org/x/missing/1.0/missing-1.0.pom',
+      ].join('\n');
+      expect(parseDependencyTreeOutput(failed, 'gradle').map(d => `${d.groupId}:${d.artifactId}:${d.version}`)).toEqual([
+        'org.x:lib:1.2.3',
       ]);
     });
   });
@@ -134,7 +158,7 @@ describe('a cached resolved tree', () => {
   });
 
   /** A project whose sidecar holds `coordinates` read from `rawText`. */
-  function cachedProject(name: string, buildFileName: string, kind: 'maven' | 'gradle', coordinates: object[], rawText: string): string {
+  async function cachedProject(name: string, buildFileName: string, kind: 'maven' | 'gradle', coordinates: object[], rawText: string): Promise<string> {
     const dir = path.join(tmpDir, name);
     fs.mkdirSync(dir);
     const buildFile = path.join(dir, buildFileName);
@@ -146,6 +170,7 @@ describe('a cached resolved tree', () => {
       kind,
       buildFile,
       buildFileMtime: fs.statSync(buildFile).mtimeMs,
+      buildInputs: await readBuildInputs(buildFile, kind),
       declared: [],
       tree: 'resolved',
       resolved: { coordinates, rawText },
@@ -165,24 +190,24 @@ describe('a cached resolved tree', () => {
       { groupId: 'com.example', artifactId: 'app', version: '1.0.0' },
       { groupId: 'com.example', artifactId: 'sdk', version: 'jdk11', scope: '2026.10.27' },
     ];
-    const ctx = await getProjectContext(cachedProject('maven', 'pom.xml', 'maven', stale, raw));
+    const ctx = await getProjectContext(await cachedProject('maven', 'pom.xml', 'maven', stale, raw));
     expect(ctx.tree).toBe('resolved');
     expect(ctx.resolved?.coordinates).toEqual([
       { groupId: 'com.example', artifactId: 'app', version: '1.0.0', scope: undefined },
-      { groupId: 'com.example', artifactId: 'sdk', version: '2026.10.27', scope: 'compile' },
+      { groupId: 'com.example', artifactId: 'sdk', version: '2026.10.27', scope: 'compile', classifier: 'jdk11' },
       { groupId: 'org.w', artifactId: 'last', version: '6.0', scope: 'compile' },
     ]);
   });
 
   it('is read again with the parser of its build tool', async () => {
     const raw = ['+--- org.x:lib:1.2.3', '\\--- org.z:last:3.0'].join('\n');
-    const ctx = await getProjectContext(cachedProject('gradle', 'build.gradle', 'gradle', [{ groupId: 'org.x', artifactId: 'lib', version: '1.2.3' }], raw));
+    const ctx = await getProjectContext(await cachedProject('gradle', 'build.gradle', 'gradle', [{ groupId: 'org.x', artifactId: 'lib', version: '1.2.3' }], raw));
     expect(ctx.resolved?.coordinates.map(c => `${c.artifactId}:${c.version}`)).toEqual(['lib:1.2.3', 'last:3.0']);
   });
 
   it('keeps its coordinates when it has no raw output', async () => {
     const kept = [{ groupId: 'org.x', artifactId: 'lib', version: '1.0.0' }];
-    const ctx = await getProjectContext(cachedProject('no-raw', 'pom.xml', 'maven', kept, ''));
+    const ctx = await getProjectContext(await cachedProject('no-raw', 'pom.xml', 'maven', kept, ''));
     expect(ctx.resolved?.coordinates).toEqual(kept);
   });
 
@@ -190,7 +215,7 @@ describe('a cached resolved tree', () => {
     // The coordinates were read from the whole output; the sidecar keeps 200,000 characters of it.
     const kept = [{ groupId: 'org.x', artifactId: 'lib', version: '1.0.0' }, { groupId: 'org.y', artifactId: 'late', version: '2.0.0' }];
     const raw = '[INFO] +- org.x:lib:jar:1.0.0:compile\n'.padEnd(200_000, ' ') + '\n... (truncated 5000 chars, raw output exceeds 200000 chars)';
-    const ctx = await getProjectContext(cachedProject('cut', 'pom.xml', 'maven', kept, raw));
+    const ctx = await getProjectContext(await cachedProject('cut', 'pom.xml', 'maven', kept, raw));
     expect(ctx.resolved?.coordinates).toEqual(kept);
   });
 });
