@@ -176,7 +176,9 @@ export async function getSettledProjectContext(rootPath: string): Promise<Projec
   if (!ctx.buildFile) return ctx;
   const inFlight = resolutionInFlight.get(ctx.buildFile);
   if (inFlight) await inFlight;
-  return memoryCache.get(ctx.buildFile) ?? ctx;
+  // The in-flight resolution mutates this very context. The cache may hold a
+  // different context when the build file changed while it was resolving.
+  return ctx;
 }
 
 // ---------------------------------------------------------------------------

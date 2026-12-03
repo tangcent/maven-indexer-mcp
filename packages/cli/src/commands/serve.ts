@@ -1,4 +1,5 @@
 import readline from 'readline';
+import { once } from 'events';
 import { Readable, Writable } from 'stream';
 import { explore, getSettledProjectContext, ExploreInput } from '@maven-indexer/engine';
 
@@ -28,7 +29,9 @@ export async function run(input: Readable = process.stdin, output: Writable = pr
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     for await (const line of lines) {
       if (!line.trim()) continue;
-      output.write(JSON.stringify(await answer(line)) + '\n');
+      if (!output.write(JSON.stringify(await answer(line)) + '\n')) {
+        await once(output, 'drain');
+      }
     }
   } finally {
     console.log = log;

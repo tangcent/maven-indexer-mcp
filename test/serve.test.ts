@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
 import fs from 'fs';
-import { Readable, PassThrough } from 'stream';
+import { Readable, PassThrough, Writable } from 'stream';
 import { Indexer, Config, DB, explore } from '@maven-indexer/engine';
 import { run } from '../packages/cli/src/commands/serve.js';
 import { buildArtifact, createTempWorkspace } from './helpers/fixture.js';
@@ -107,6 +107,40 @@ describe('serve', () => {
     // Without the wait the explore request would still see the declared tree.
     expect(responses[1].result._meta.project).toMatchObject({ tree: 'resolved', resolution: 'project-pinned' });
   }, 30_000);
+
+  it('waits for the output to drain before answering the next request', async () => {
+    const writes: any[] = [];
+    let firstWritten!: () => void;
+    let release!: () => void;
+    const written = new Promise<void>((resolve) => { firstWritten = resolve; });
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, callback) {
+        writes.push(JSON.parse(chunk.toString()));
+        if (writes.length === 1) {
+          firstWritten();
+          release = () => callback();
+        } else {
+          callback();
+        }
+      },
+    });
+    const request = JSON.stringify({
+      id: 1,
+      command: 'explore',
+      args: { identifiers: ['com.example.Missing'], include: ['signatures'] },
+    });
+    const pending = run(
+      Readable.from([request, request.replace('"id":1', '"id":2')].join('\n') + '\n'),
+      output,
+    );
+    await written;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(writes.map((w) => w.id)).toEqual([1]);
+    release();
+    await pending;
+    expect(writes.map((w) => w.id)).toEqual([1, 2]);
+  });
 
   it('answers a bad line with an error and goes on', async () => {
     const responses = await serve([

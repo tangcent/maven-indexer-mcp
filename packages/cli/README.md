@@ -54,3 +54,19 @@ All query commands support:
 - `--json` (machine-readable JSON)
 - `--for-llm` (trimmed text for LLM context budgets)
 - `--json --for-llm` (trimmed JSON for LLM context budgets)
+
+## Long-running serve
+
+`maven-indexer-cli serve` answers requests read from stdin, one JSON object per line, and writes
+one JSON answer per line to stdout, in order, until stdin ends. A caller with many questions keeps
+one process and its warm caches instead of starting one process per question.
+
+```json
+{"id":1,"command":"project-context","args":{"projectPath":"/abs/project"}}
+{"id":2,"command":"explore","args":{"identifiers":["com.example.OrderClient"],"include":["source"],"projectPath":"/abs/project"}}
+```
+
+Each answer is `{"id":...,"result":...}`, the payload the one-shot command prints with `--json`, or
+`{"id":...,"error":"..."}`. Supported commands are `explore` and `project-context`; stdout carries
+answers only. Send `project-context` first when versions must be pinned to the project's resolved
+dependency tree.
