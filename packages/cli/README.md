@@ -69,4 +69,6 @@ one process and its warm caches instead of starting one process per question.
 Each answer is `{"id":...,"result":...}`, the payload the one-shot command prints with `--json`, or
 `{"id":...,"error":"..."}`. Supported commands are `explore` and `project-context`; stdout carries
 answers only. Send `project-context` first when versions must be pinned to the project's resolved
-dependency tree.
+dependency tree. With a `projectPath`, `explore` reads classes from the jars of that tree in the
+local Maven/Gradle cache, indexed or not, and falls back to the index for anything the tree does
+not hold.

@@ -183,6 +183,19 @@ const MIGRATIONS: Migration[] = [
     // with no edges. Without an index each cascade scans the whole edge table.
     sql: 'CREATE INDEX IF NOT EXISTS idx_call_edges_artifact ON call_edges(artifact_id);',
   },
+  {
+    version: 11,
+    name: 'add_jar_listings',
+    // The top-level classes of a jar of a project's dependency tree, one name
+    // per line, read from its central directory. A row holds while the jar's
+    // size and mtime (ms, truncated) are unchanged. See project_classes.ts.
+    sql: `CREATE TABLE IF NOT EXISTS jar_listings (
+    jar_path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    classes TEXT NOT NULL
+  );`,
+  },
 ];
 
 export class DB {

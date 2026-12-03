@@ -60,7 +60,8 @@ maven-indexer-cli --for-llm explore OrderClient --project-path /abs/path/to/proj
 implementations, callers and callees. `--max-lines` sets the line budget (default 200).
 
 `--project-path` defaults to the current directory. Run from the project root (or pass the path)
-so the version that project actually uses is picked when several versions are cached.
+so the version that project actually uses is picked when several versions are cached: classes are
+read from the jars of the project's dependency tree, indexed or not, and the index is the fallback.
 
 If no identifier resolves, the `### Meta` block lists it under `unresolved`. Try a shorter name,
 `search-classes`, or `--question "<what you are looking for>"`.
@@ -126,5 +127,6 @@ Set these environment variables when the defaults do not fit:
 - `MAVEN_REPO`: Maven repository path, if not `~/.m2/repository`.
 - `GRADLE_REPO_PATH`: Gradle cache path, if not `~/.gradle/caches/modules-2/files-2.1`.
 - `INCLUDED_PACKAGES` / `EXCLUDED_PACKAGES`: comma-separated package patterns to index or skip
-  (for example `EXCLUDED_PACKAGES=java.*,javax.*,sun.*`).
+  (for example `EXCLUDED_PACKAGES=java.*,javax.*,sun.*`). They scope the index only, not classes
+  read from a project's dependency jars.
 - `VERSION_RESOLUTION_STRATEGY`: `semver` (default), `latest-published` or `latest-used`.

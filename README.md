@@ -222,6 +222,8 @@ the configuration:
   except for force-include (`!`) entries. **Recommended default:**
   `java.*,javax.*,sun.*,jdk.internal.*,org.omg.*`. Excluding `org.springframework.*` is a trade-off (smaller index
   vs. losing Spring-internal queries) — leave Spring indexed unless index size is a concern.
+  `INCLUDED_PACKAGES` and `EXCLUDED_PACKAGES` scope the index only: `explore` with a `projectPath` reads any class of
+  the project's dependency jars.
 * **`MAVEN_INDEXER_CFR_PATH`**: (Optional) Absolute path to a specific CFR decompiler JAR. If not provided, the server
   will attempt to use its bundled CFR version.
 * **`VERSION_RESOLUTION_STRATEGY`**: (Optional) Strategy to choose the version when multiple versions of an artifact are found and no specific coordinate is provided.
@@ -277,7 +279,7 @@ By default only **`explore`** is registered — it covers almost every question 
     - `include` (string[], optional): sections to populate. Omit for the default (`signatures`, `implementations`, `callers`, `callees`). Vocabulary: `source`, `signatures`, `implementations`, `callers`, `callees`, `path`, `resources`, `dependencies`, `dependents`.
     - `maxLines` (number, optional): line budget (default 200).
     - `question` (string, optional): natural-language question; used as a fallback when no identifier resolves (search-candidates mode).
-    - `projectPath` (string, REQUIRED for MCP; optional for CLI — defaults to cwd): absolute path to the project root. MCP servers launch globally with an unreliable cwd, so state the project explicitly to pin version resolution to your project's dependencies.
+    - `projectPath` (string, REQUIRED for MCP; optional for CLI — defaults to cwd): absolute path to the project root. MCP servers launch globally with an unreliable cwd, so state the project explicitly to pin version resolution to your project's dependencies. With a project path, a class is read from the jars of the project's dependency tree in the local Maven/Gradle cache — the exact versions the project uses, indexed or not — and the index is the fallback for anything the tree does not hold. The class list of each jar is cached and read again when the jar changes, so a rebuilt SNAPSHOT is seen without re-indexing.
   - **Output:** composed, line-capped text with the requested sections.
 
 ### Narrow Tools (opt-in via MAVEN_INDEXER_MCP_TOOLS)
