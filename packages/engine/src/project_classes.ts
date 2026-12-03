@@ -5,6 +5,13 @@
  * index. The version a project uses is often not indexed, and the classes a
  * new snapshot adds are not until the next index pass.
  *
+ * `mvn dependency:tree` downloads POMs only, so the jar of a version the
+ * project moved to may not be on disk until the project is built. Such a
+ * dependency is read from another local version of the same artifact, chosen
+ * as the index chooses among versions (`ArtifactResolver`), and marked with
+ * the version the tree asked for. Those jars come after the jars of the exact
+ * versions for every class.
+ *
  * The listing of a jar (its top-level class names, from the central directory
  * only) is cached in the `jar_listings` table and read again when the jar's
  * size or mtime changes. The map is built once per process for each tree.
@@ -19,17 +26,26 @@ import crypto from 'crypto';
 import yauzl from 'yauzl';
 import { Config } from './config.js';
 import { DB } from './db/index.js';
+import { ArtifactResolver } from './artifact_resolver.js';
+import type { Artifact } from './indexer.js';
+import type { Layout } from './path_helpers.js';
 import type { ProjectContext, ProjectDep } from './project_context.js';
 
 /** A jar of a project's dependency tree. */
 export interface TreeJar {
   groupId: string;
   artifactId: string;
+  /** The version of the jar. */
   version: string;
   classifier?: string;
   mainJar: string;
   /** Present when the sources jar of the version exists. */
   sourcesJar?: string;
+  /**
+   * Present when this is another local version of the dependency, as the jar
+   * of the version the tree names (this field) is not on disk.
+   */
+  requestedVersion?: string;
 }
 
 /**
@@ -45,10 +61,12 @@ const classMaps = new Map<string, Promise<Map<string, TreeJar[]>>>();
 let pruned = false;
 
 /**
- * The jars of the project's dependency tree that hold each class, in tree
- * order: the resolved tree, else the declared dependencies of a concrete
- * version. Undefined when the context names no such dependency. Jars missing
- * from the local repositories are left out.
+ * The jars of the project's dependency tree that hold each class: the jars of
+ * the exact versions in tree order, then the other local versions read for
+ * dependencies whose jar is missing, in tree order. The tree is the resolved
+ * one, else the declared dependencies of a concrete version. Undefined when
+ * the context names no such dependency. A dependency with no local jar in any
+ * version is left out.
  */
 export async function getProjectClasses(ctx: ProjectContext): Promise<Map<string, TreeJar[]> | undefined> {
   const coordinates = treeCoordinates(ctx);
@@ -58,8 +76,8 @@ export async function getProjectClasses(ctx: ProjectContext): Promise<Map<string
   const tree = crypto.createHash('sha1')
     .update(coordinates.map(c => `${c.groupId}:${c.artifactId}:${c.version}:${c.classifier ?? ''}`).join('\n'))
     .digest('hex');
-  // A tree resolved again, or other repositories, make another map.
-  const key = JSON.stringify([ctx.buildFile, config.localRepository, config.gradleRepository, tree]);
+  // A tree resolved again, other repositories or another version strategy make another map.
+  const key = JSON.stringify([ctx.buildFile, config.localRepository, config.gradleRepository, config.versionResolutionStrategy, tree]);
   let classes = classMaps.get(key);
   if (!classes) {
     classes = buildClassMap(coordinates, config.localRepository, config.gradleRepository);
@@ -83,11 +101,19 @@ function treeCoordinates(ctx: ProjectContext): ProjectDep[] {
 }
 
 async function buildClassMap(coordinates: ProjectDep[], mavenRepo: string, gradleRepo: string): Promise<Map<string, TreeJar[]>> {
-  const jars: TreeJar[] = [];
+  const exact: TreeJar[] = [];
+  const others: TreeJar[] = [];
   for (const dep of coordinates) {
-    const jar = locateJar(dep, mavenRepo, gradleRepo);
-    if (jar) jars.push(jar);
+    const found = locateJar(dep, dep.version!, mavenRepo, gradleRepo);
+    if (found) {
+      exact.push(found.jar);
+      continue;
+    }
+    const other = await locateOtherVersion(dep, mavenRepo, gradleRepo);
+    if (other) others.push(other);
   }
+  // A class of an exact version is never shadowed by another version's jar.
+  const jars = [...exact, ...others];
   const listings = await readListings(jars.map(j => j.mainJar));
 
   const classes = new Map<string, TreeJar[]>();
@@ -109,9 +135,13 @@ async function buildClassMap(coordinates: ProjectDep[], mavenRepo: string, gradl
  * directory (Maven) or in a hash directory of the same version (Gradle).
  * A dependency without a jar (a POM, a BOM, one never downloaded) is undefined.
  */
-function locateJar(dep: ProjectDep, mavenRepo: string, gradleRepo: string): TreeJar | undefined {
+function locateJar(
+  dep: ProjectDep,
+  version: string,
+  mavenRepo: string,
+  gradleRepo: string,
+): { jar: TreeJar; layout: Layout } | undefined {
   const { groupId, artifactId, classifier } = dep;
-  const version = dep.version!;
   const base = `${artifactId}-${version}`;
   const jarName = classifier ? `${base}-${classifier}.jar` : `${base}.jar`;
   const sourcesName = `${base}-sources.jar`;
@@ -127,7 +157,7 @@ function locateJar(dep: ProjectDep, mavenRepo: string, gradleRepo: string): Tree
     const mainJar = path.join(dir, jarName);
     if (fileStat(mainJar)) {
       const sourcesJar = path.join(dir, sourcesName);
-      return jar(mainJar, fileStat(sourcesJar) ? sourcesJar : undefined);
+      return { jar: jar(mainJar, fileStat(sourcesJar) ? sourcesJar : undefined), layout: 'maven' };
     }
   }
 
@@ -149,9 +179,51 @@ function locateJar(dep: ProjectDep, mavenRepo: string, gradleRepo: string): Tree
       return found?.file;
     };
     const mainJar = newest(jarName);
-    if (mainJar) return jar(mainJar, newest(sourcesName));
+    if (mainJar) return { jar: jar(mainJar, newest(sourcesName)), layout: 'gradle' };
   }
   return undefined;
+}
+
+/**
+ * Another local version of a dependency whose jar (of its classifier) is not
+ * on disk, from the version directories of the Maven repository and the
+ * Gradle cache: the one `ArtifactResolver.resolveBestArtifact` picks among
+ * those that hold the jar (a sources jar first, then VERSION_RESOLUTION_STRATEGY).
+ */
+async function locateOtherVersion(dep: ProjectDep, mavenRepo: string, gradleRepo: string): Promise<TreeJar | undefined> {
+  const { groupId, artifactId } = dep;
+  const versions = new Set<string>();
+  const addVersions = (dir: string): void => {
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) versions.add(entry.name);
+      }
+    } catch {
+      // Not in this repository.
+    }
+  };
+  if (mavenRepo) addVersions(path.join(mavenRepo, ...groupId.split('.'), artifactId));
+  if (gradleRepo) addVersions(path.join(gradleRepo, groupId, artifactId));
+  versions.delete(dep.version!);
+
+  // Artifacts shaped as the index records them, so the resolver compares them alike.
+  const candidates = new Map<Artifact, TreeJar>();
+  for (const version of versions) {
+    const found = locateJar(dep, version, mavenRepo, gradleRepo);
+    if (!found) continue;
+    const { jar, layout } = found;
+    candidates.set({
+      id: candidates.size + 1,
+      groupId,
+      artifactId,
+      version,
+      abspath: layout === 'maven' ? path.dirname(jar.mainJar) : jar.mainJar,
+      hasSource: Boolean(jar.sourcesJar),
+      layout,
+    }, jar);
+  }
+  const best = await ArtifactResolver.resolveBestArtifact([...candidates.keys()]);
+  return best && { ...candidates.get(best)!, requestedVersion: dep.version };
 }
 
 function fileStat(file: string): fs.Stats | undefined {

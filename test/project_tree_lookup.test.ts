@@ -354,6 +354,99 @@ describe('class lookup in the project dependency tree', () => {
     expect(classes!.get('com.example.Top')).toEqual([{ groupId: 'com.example', artifactId: 'mixed', version: '1.0.0', mainJar: jar }]);
   });
 
+  describe('when the jar of the tree version is not downloaded', () => {
+    /** A version `mvn dependency:tree` resolved without downloading its jar: the POM only. */
+    function pomOnly(coordinate: string): void {
+      const [groupId, artifactId, version] = coordinate.split(':');
+      const dir = path.join(repoDir, ...groupId.split('.'), artifactId, version);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${artifactId}-${version}.pom`), '<project/>');
+    }
+
+    it('reads another local version, reported as cache-wide with the version read', async () => {
+      mavenJar('com.example:lib:1.0.0', ['com.example.Moved'], { 'com.example.Moved': source('com.example.Moved', 'Version one.') });
+      pomOnly('com.example:lib:2.0.0-SNAPSHOT');
+      const dir = await project('fallback', { resolved: [dep('com.example:lib:2.0.0-SNAPSHOT')] });
+
+      const result = await read('com.example.Moved', dir);
+      expect(result._meta.resolved['com.example.Moved']).toEqual({ artifact: 'com.example:lib:1.0.0', policy: 'cache-wide' });
+      expect(result.classes[0].source).toContain('Version one.');
+    });
+
+    it('reads another version from the Gradle cache', async () => {
+      const glib = path.join(gradleDir, 'com.example', 'glib');
+      jarIn(path.join(glib, '1.0.0', 'a1b2c3'), 'com.example:glib:1.0.0', ['com.example.FromGradle'],
+        { 'com.example.FromGradle': source('com.example.FromGradle', 'Gradle one.') });
+      fs.mkdirSync(path.join(glib, '2.0.0', 'd4e5f6'), { recursive: true });
+      fs.writeFileSync(path.join(glib, '2.0.0', 'd4e5f6', 'glib-2.0.0.pom'), '<project/>');
+      const dir = await project('gradle-fallback', { resolved: [dep('com.example:glib:2.0.0')] });
+
+      expect((await read('com.example.FromGradle', dir))._meta.resolved['com.example.FromGradle'])
+        .toEqual({ artifact: 'com.example:glib:1.0.0', policy: 'cache-wide' });
+    });
+
+    it('does not read another version when the jar of the tree version is there', async () => {
+      mavenJar('com.example:lib:1.0.0', ['com.example.Both'], { 'com.example.Both': source('com.example.Both', 'One.') });
+      mavenJar('com.example:lib:2.0.0', ['com.example.Both'], { 'com.example.Both': source('com.example.Both', 'Two.') });
+      const dir = await project('exact-present', { resolved: [dep('com.example:lib:1.0.0')] });
+
+      const result = await read('com.example.Both', dir);
+      expect(result._meta.resolved['com.example.Both']).toEqual({ artifact: 'com.example:lib:1.0.0', policy: 'project-pinned' });
+      expect(result.classes[0].source).toContain('One.');
+    });
+
+    it('reads a class from the exact jar of a later dependency before another version of an earlier one', async () => {
+      mavenJar('com.example:a:1.0.0', ['com.example.Shared'], { 'com.example.Shared': source('com.example.Shared', 'From another version of a.') });
+      pomOnly('com.example:a:2.0.0');
+      mavenJar('com.example:b:1.0.0', ['com.example.Shared'], { 'com.example.Shared': source('com.example.Shared', 'From b.') });
+      const dir = await project('exact-first', { resolved: [dep('com.example:a:2.0.0'), dep('com.example:b:1.0.0')] });
+
+      const result = await read('com.example.Shared', dir);
+      expect(result._meta.resolved['com.example.Shared']).toEqual({ artifact: 'com.example:b:1.0.0', policy: 'project-pinned' });
+      expect(result.classes[0].source).toContain('From b.');
+    });
+
+    it('reads another version that has the jar of the classifier', async () => {
+      const sources = { 'com.example.Modern': source('com.example.Modern', 'Modern.') };
+      mavenJar('com.example:lib:1.0.0', ['com.example.Modern'], sources, 'jdk11');
+      mavenJar('com.example:lib:1.5.0', ['com.example.Modern'], sources); // newer, without that classifier
+      pomOnly('com.example:lib:2.0.0');
+      const dir = await project('classifier-fallback', { resolved: [dep('com.example:lib:2.0.0', 'jdk11')] });
+
+      expect((await read('com.example.Modern', dir))._meta.resolved['com.example.Modern'])
+        .toEqual({ artifact: 'com.example:lib:1.0.0', policy: 'cache-wide' });
+    });
+
+    it('chooses among other versions as VERSION_RESOLUTION_STRATEGY does', async () => {
+      const older = mavenJar('com.example:lib:1.0.0', ['com.example.Chosen'], { 'com.example.Chosen': source('com.example.Chosen', 'One.') });
+      mavenJar('com.example:lib:2.0.0', ['com.example.Chosen'], { 'com.example.Chosen': source('com.example.Chosen', 'Two.') });
+      pomOnly('com.example:lib:3.0.0');
+      const tree = { resolved: [dep('com.example:lib:3.0.0')] };
+
+      // semver (the default): the newest version.
+      expect((await read('com.example.Chosen', await project('semver', tree)))._meta.resolved['com.example.Chosen'].artifact)
+        .toBe('com.example:lib:2.0.0');
+
+      // latest-published: the version whose jar changed last.
+      const later = new Date(Date.now() + 60_000);
+      fs.utimesSync(older, later, later);
+      (await Config.getInstance()).versionResolutionStrategy = 'latest-published';
+      expect((await read('com.example.Chosen', await project('latest-published', tree)))._meta.resolved['com.example.Chosen'].artifact)
+        .toBe('com.example:lib:1.0.0');
+    });
+
+    it('prefers another version with a sources jar', async () => {
+      mavenJar('com.example:lib:1.0.0', ['com.example.Documented'], { 'com.example.Documented': source('com.example.Documented', 'Documented.') });
+      mavenJar('com.example:lib:2.0.0', ['com.example.Documented']);
+      pomOnly('com.example:lib:3.0.0');
+      const dir = await project('sources-fallback', { resolved: [dep('com.example:lib:3.0.0')] });
+
+      const result = await read('com.example.Documented', dir);
+      expect(result._meta.resolved['com.example.Documented'].artifact).toBe('com.example:lib:1.0.0');
+      expect(result.classes[0].source).toContain('Documented.');
+    });
+  });
+
   it('builds the classes of a 300-jar tree from cached listings well under a second', async () => {
     const coordinates: ProjectDep[] = [];
     for (let i = 0; i < 300; i++) {
