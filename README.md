@@ -55,6 +55,10 @@ maven-indexer-cli refresh-index   # build the index once; later runs use `maven-
 
 Or run it without installing: `npx -y maven-indexer-cli <command>`.
 
+For many queries against one project, `maven-indexer-cli serve` keeps one process and its caches:
+it reads one JSON request per line from stdin and writes one JSON answer per line to stdout. See
+the [CLI README](packages/cli/README.md#long-running-serve) for the protocol.
+
 #### Install the skill with maven-indexer-cli
 
 Once the CLI is installed, it can install the skill it ships with:

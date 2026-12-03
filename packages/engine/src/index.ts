@@ -25,5 +25,5 @@ export * from './llm_format.js';
 export * from './output.js';
 export { explore } from './explore.js';
 export type { ExploreInput, ExploreResult, ClassEntry, EdgeEntry, PathStep, ResourceEntry, DepEntry, IncludeSection } from './explore.js';
-export { getProjectContext } from './project_context.js';
+export { getProjectContext, getSettledProjectContext } from './project_context.js';
 export type { ProjectContext, ProjectCoordinate, ProjectDep, ResolvedTree } from './project_context.js';

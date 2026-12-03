@@ -88,6 +88,26 @@ Use these when you need one specific slice, more results than `explore` shows, o
 
 Run `maven-indexer-cli <command> --help` for the full option list.
 
+## Long-running `serve`
+
+For many questions about the same project, keep one process instead of starting one per query:
+
+```bash
+maven-indexer-cli serve
+```
+
+Write one JSON request per line to stdin and read one JSON answer per line from stdout, in order,
+until stdin ends. Only `explore` and `project-context` are supported; `args` are the flags of the
+one-shot command.
+
+```json
+{"id":1,"command":"project-context","args":{"projectPath":"/abs/project"}}
+{"id":2,"command":"explore","args":{"identifiers":["com.example.OrderClient"],"include":["source"],"projectPath":"/abs/project"}}
+```
+
+Each answer is `{"id":...,"result":...}` or `{"id":...,"error":"..."}`. stdout carries answers only.
+Send `project-context` first when versions must be pinned to the project's resolved tree.
+
 ## Tips
 
 - Reach for `get-class --type source` only when signatures are not enough; source is long.

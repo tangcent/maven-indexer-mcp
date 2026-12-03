@@ -164,6 +164,23 @@ export async function getProjectContext(rootPath: string): Promise<ProjectContex
   return ctx;
 }
 
+/**
+ * The project context once the dependency tree being resolved for it, if any,
+ * is done: the resolved view, or the declared one with `resolveError` when the
+ * resolution failed. A long-lived process asks this before the queries that
+ * pin versions, as a one-shot command gets the resolved view on the next run
+ * because it waits for the resolution before it exits.
+ */
+export async function getSettledProjectContext(rootPath: string): Promise<ProjectContext> {
+  const ctx = await getProjectContext(rootPath);
+  if (!ctx.buildFile) return ctx;
+  const inFlight = resolutionInFlight.get(ctx.buildFile);
+  if (inFlight) await inFlight;
+  // The in-flight resolution mutates this very context. The cache may hold a
+  // different context when the build file changed while it was resolving.
+  return ctx;
+}
+
 // ---------------------------------------------------------------------------
 // Build file detection (walk up)
 // ---------------------------------------------------------------------------
@@ -311,19 +328,44 @@ function parseGradleBuildFile(buildFile: string): GradleParseResult {
 // Dependency tree output parsing (resolved view)
 // ---------------------------------------------------------------------------
 
+/** Maven dependency scopes; Maven 4 adds compile-only, test-only and test-runtime. */
+const MAVEN_SCOPES = new Set([
+  'compile', 'provided', 'runtime', 'test', 'system', 'import',
+  'compile-only', 'test-only', 'test-runtime',
+]);
+
+/**
+ * The version and scope of a node of `mvn dependency:tree`, which reads
+ * `groupId:artifactId:type[:classifier]:version[:scope]`: only the root has no
+ * scope, and the type may be any (`test-jar`, `ejb-client`, ...).
+ */
+function mavenVersionAndScope(parts: string[]): { version?: string; scope?: string } {
+  switch (parts.length) {
+    case 4:
+      return { version: parts[3] };
+    case 5:
+      return MAVEN_SCOPES.has(parts[4]) ? { version: parts[3], scope: parts[4] } : { version: parts[4] };
+    case 6:
+      return { version: parts[4], scope: parts[5] };
+    default:
+      return {};
+  }
+}
+
 /**
  * Parses the output of `mvn dependency:tree` / `gradle dependencies` into a
  * flat list of resolved coordinates. Deduplicates by `g:a`, keeping the first
  * occurrence (resolved version).
  */
-function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): ProjectDep[] {
+export function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): ProjectDep[] {
   const coords = new Map<string, ProjectDep>();
 
   for (const rawLine of output.split('\n')) {
     // Strip [INFO]/[WARNING]/[ERROR] prefixes (Maven)
     let line = rawLine.replace(/^\s*\[[A-Z]+\]\s*/, '');
-    // Strip tree-drawing characters (+- | \ and tabs).
-    line = line.replace(/^[+\-| \t]+/, '').trim();
+    // Strip tree-drawing characters (+- | \ and tabs). The last child of a node
+    // is drawn with a backslash: `\- ` (Maven), `\--- ` (Gradle).
+    line = line.replace(/^[+\-|\\ \t]+/, '').trim();
     if (!line) continue;
 
     // Handle Gradle version mediation: "g:a:v -> v2" (resolved version is v2)
@@ -365,7 +407,9 @@ function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradle'): Pr
     let version: string | undefined;
     let scope: string | undefined;
 
-    if (parts.length >= 5) {
+    if (kind === 'maven' && parts.length >= 4) {
+      ({ version, scope } = mavenVersionAndScope(parts));
+    } else if (parts.length >= 5) {
       // g:a:type:v:scope (Maven) or g:a:type:v:scope:other
       if (KNOWN_PACKAGING_TYPES.has(parts[2].toLowerCase())) {
         version = parts[3];
@@ -525,21 +569,27 @@ async function runDependencyTree(
   }
 }
 
-/** Spawns a child process with a hard timeout. Resolves stdout/stderr/exitCode. */
-function spawnWithTimeout(
+/**
+ * Spawns a child process with a hard timeout. Resolves stdout/stderr/exitCode.
+ *
+ * At the timeout it rejects at once: the build tool the command starts
+ * inherits the output pipes, and waiting for them to close would wait for that
+ * process, however long it runs.
+ */
+export function spawnWithTimeout(
   cmd: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return new Promise((resolve, reject) => {
+    const isWindows = process.platform === 'win32';
     let child: ReturnType<typeof spawn>;
     try {
       // Windows note: `mvn`/`gradle` are batch wrappers (mvn.cmd / gradlew.bat).
       // Node cannot spawn those directly (ENOENT) without going through cmd.exe.
       // `cmd` and `args` here are fixed constants (no user input), so enabling
       // the shell introduces no injection surface.
-      const isWindows = process.platform === 'win32';
       child = spawn(cmd, args, {
         cwd,
         detached: false,
@@ -553,11 +603,16 @@ function spawnWithTimeout(
 
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
+    let settled = false;
 
     const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      settled = true;
+      killTree(child, isWindows);
+      // Stop reading, and let the process exit without waiting for the child.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      reject(new Error(`Process timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout?.on('data', (data: Buffer) => { stdout += data.toString(); });
@@ -565,17 +620,40 @@ function spawnWithTimeout(
 
     child.on('error', (err: Error) => {
       clearTimeout(timer);
+      if (settled) return;
+      settled = true;
       reject(err);
     });
 
     child.on('close', (code: number | null) => {
       clearTimeout(timer);
-      if (timedOut) {
-        reject(new Error(`Process timed out after ${timeoutMs}ms`));
-      } else {
-        resolve({ stdout, stderr, exitCode: code });
-      }
+      if (settled) return;
+      settled = true;
+      resolve({ stdout, stderr, exitCode: code });
     });
+  });
+}
+
+/**
+ * Ends a timed-out child. On Windows the child is cmd.exe, and killing it
+ * leaves the build tool it started (mvn.cmd → java) running, so the whole tree
+ * is ended. Elsewhere the command is the build tool's own script, which execs
+ * java in its place.
+ */
+function killTree(child: ReturnType<typeof spawn>, isWindows: boolean): void {
+  const killChild = () => {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  };
+  if (!isWindows || child.pid === undefined) {
+    killChild();
+    return;
+  }
+  // Not spawnSync: taskkill can take seconds on a busy machine, and a
+  // long-running server would stop answering meanwhile.
+  const taskkill = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  taskkill.on('error', killChild);
+  taskkill.on('exit', (code) => {
+    if (code !== 0) killChild();
   });
 }
 
@@ -597,12 +675,24 @@ async function readSidecar(buildFile: string, expectedMtime: number): Promise<Pr
     const parsed = JSON.parse(content) as ProjectContext;
     // Cache hit only if the build-file mtime matches (Layer 2 invalidation law)
     if (parsed.buildFileMtime === expectedMtime) {
-      return parsed;
+      return withCoordinatesReadAgain(parsed);
     }
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The resolved coordinates of a sidecar, read again from the raw output kept
+ * next to them, so a sidecar written by an older parser does not serve what
+ * that parser misread until the build file changes. An output cut to
+ * `MAX_RAW_TEXT_CHARS` keeps the coordinates read from it in full.
+ */
+function withCoordinatesReadAgain(ctx: ProjectContext): ProjectContext {
+  const rawText = ctx.resolved?.rawText;
+  if (!ctx.resolved || !rawText || rawText.length > MAX_RAW_TEXT_CHARS || ctx.kind === 'none') return ctx;
+  return { ...ctx, resolved: { ...ctx.resolved, coordinates: parseDependencyTreeOutput(rawText, ctx.kind) } };
 }
 
 /**
