@@ -127,7 +127,7 @@ describe('batched missing-JAR artifact pruning', () => {
         DB.reset();
 
         db = DB.getInstance(dbFile);
-        expect(db.getDb().pragma('user_version', { simple: true })).toBe(10);
+        expect(db.getDb().pragma('user_version', { simple: true })).toBe(11);
         expect(snapshot()).toEqual(before);
         const indexes = db.prepare('PRAGMA index_list(call_edges)').all() as { name: string }[];
         expect(indexes.map(index => index.name)).toContain('idx_call_edges_artifact');

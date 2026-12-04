@@ -34,7 +34,7 @@ Add the following to your MCP client config:
 
 ## Default tool
 
-By default only `explore` is registered — one call answers most questions about a class, dependency, or call flow in the local JVM artifact cache. Pass `projectPath` (absolute project root) on every call to pin version resolution to your project's dependencies.
+By default only `explore` is registered — one call answers most questions about a class, dependency, or call flow in the local JVM artifact cache. Pass `projectPath` (absolute project root) on every call to pin version resolution to your project's dependencies: classes are then read from the jars of the project's dependency tree, the exact versions it uses, with the index as the fallback.
 
 ## Opt-in narrow tools
 

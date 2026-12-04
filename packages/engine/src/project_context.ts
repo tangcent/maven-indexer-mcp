@@ -7,7 +7,9 @@
  * view (`mvn dependency:tree` / `gradle dependencies`) in the background. The
  * first call returns the declared view; subsequent calls return the resolved
  * view once ready. Results are cached in-memory and in a sidecar JSON file,
- * keyed by build-file mtime.
+ * valid while the build-file mtime and the content of the build inputs (every
+ * build file of the project, and the local POM of each snapshot dependency)
+ * are unchanged.
  *
  * Behavior contract: see `test/project_context.test.ts`.
  * Build/publish flows: see `doc/development_guide.md`.
@@ -20,6 +22,7 @@ import os from 'os';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { PomParser } from './pom_parser.js';
+import { Config } from './config.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -36,6 +39,7 @@ export interface ProjectDep {
   artifactId: string;
   version?: string; // may be omitted in declared view (e.g. Gradle version catalog ref)
   scope?: string; // compile/provided/runtime/test/etc
+  classifier?: string; // e.g. `jdk11` of `g:a:jar:jdk11:v:compile` in the resolved view
 }
 
 export interface ResolvedTree {
@@ -53,6 +57,13 @@ export interface ProjectContext {
   tree: 'declared' | 'resolved' | 'none'; // 'none' when kind === 'none'
   resolveError?: string;
   lastResolveAttempt?: number;
+  /**
+   * Content hash by absolute path of the files this context was read from:
+   * the build files of the project and, once resolved, the local POM of each
+   * snapshot dependency. The context is read again when one of them changes,
+   * appears or disappears.
+   */
+  buildInputs?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -89,6 +100,14 @@ const GRADLE_CONFIG_SCOPES: Record<string, string> = {
   testRuntime: 'test',
   testImplementationOnly: 'test',
 };
+
+/**
+ * Directories the search for build files does not enter, besides hidden ones
+ * (`.git`, `.idea`, ...): build output, the packages of other tools, and
+ * sources, as build files sit at module roots and skipping sources keeps the
+ * walk cheap on a large project.
+ */
+const NON_BUILD_DIRS = new Set(['target', 'build', 'out', 'node_modules', 'src']);
 
 const KNOWN_PACKAGING_TYPES = new Set([
   'jar', 'pom', 'war', 'ear', 'bundle', 'aar', 'rar', 'tar', 'zip',
@@ -138,16 +157,24 @@ export async function getProjectContext(rootPath: string): Promise<ProjectContex
     return { kind: 'none', declared: [], tree: 'none' };
   }
 
+  // A cached context is valid while the files it was read from are unchanged:
+  // a module build file or the POM of a snapshot dependency changes the tree
+  // while the build file stays untouched.
+  const buildFiles = readBuildFiles(buildFile, kind);
+  const isValid = async (cached: ProjectContext): Promise<boolean> =>
+    cached.buildFileMtime === mtime
+    && sameInputs(cached.buildInputs, { ...buildFiles, ...await readSnapshotPoms(cached.resolved?.coordinates) });
+
   // 3. In-memory cache check (hot path — avoids re-reading sidecar JSON)
   const memCached = memoryCache.get(buildFile);
-  if (memCached && memCached.buildFileMtime === mtime) {
+  if (memCached && await isValid(memCached)) {
     maybeKickOffResolution(buildFile, memCached, kind);
     return memCached;
   }
 
   // 4. Sidecar cache check (cold start / cross-process)
   const sidecarCached = await readSidecar(buildFile, mtime);
-  if (sidecarCached) {
+  if (sidecarCached && await isValid(sidecarCached)) {
     memoryCache.set(buildFile, sidecarCached);
     maybeKickOffResolution(buildFile, sidecarCached, kind);
     return sidecarCached;
@@ -155,6 +182,8 @@ export async function getProjectContext(rootPath: string): Promise<ProjectContex
 
   // 5. Parse declared view synchronously (<50ms per NFR-8)
   const ctx = await parseDeclaredView(buildFile, kind, mtime);
+  // Read before the tree is resolved, so a change made meanwhile is seen.
+  ctx.buildInputs = buildFiles;
   memoryCache.set(buildFile, ctx);
   await writeSidecar(buildFile, ctx);
 
@@ -214,6 +243,110 @@ function findBuildFile(rootPath: string): { kind: 'maven' | 'gradle'; buildFile:
 }
 
 // ---------------------------------------------------------------------------
+// Build inputs (cache validity)
+// ---------------------------------------------------------------------------
+
+/**
+ * The build inputs of a project as they are now: the content hash of every
+ * build file under the directory of `buildFile` and, for the snapshot
+ * versions among `coordinates`, of their POM in the local repository.
+ */
+export async function readBuildInputs(
+  buildFile: string,
+  kind: 'maven' | 'gradle',
+  coordinates?: ProjectDep[],
+): Promise<Record<string, string>> {
+  return { ...readBuildFiles(buildFile, kind), ...await readSnapshotPoms(coordinates) };
+}
+
+/**
+ * The build files of the project of `buildFile` by content hash: every
+ * `pom.xml` (Maven), or every `*.gradle`, `*.gradle.kts`, `gradle.properties`
+ * and `gradle/libs.versions.toml` (Gradle), found under its directory.
+ */
+function readBuildFiles(buildFile: string, kind: 'maven' | 'gradle'): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const file of findBuildFiles(buildFile, kind)) {
+    const hash = hashFile(file);
+    if (hash) found[file] = hash;
+  }
+  return found;
+}
+
+/**
+ * The build files under the directory of `buildFile`, as `readBuildFiles`
+ * names them, `buildFile` first. Hidden directories and NON_BUILD_DIRS are
+ * not entered.
+ */
+export function findBuildFiles(buildFile: string, kind: 'maven' | 'gradle'): string[] {
+  const isBuildFile = (dir: string, name: string): boolean => kind === 'maven'
+    ? name === 'pom.xml'
+    : name.endsWith('.gradle') || name.endsWith('.gradle.kts') || name === 'gradle.properties'
+      || (name === 'libs.versions.toml' && path.basename(dir) === 'gradle');
+
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      // Links are not followed: a directory link may lead out of the project or into a cycle.
+      if (entry.isDirectory()) {
+        if (!entry.name.startsWith('.') && !NON_BUILD_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
+      } else if (entry.isFile() && isBuildFile(dir, entry.name)) {
+        found.push(path.join(dir, entry.name));
+      }
+    }
+  };
+  walk(path.dirname(buildFile));
+  const own = found.indexOf(buildFile);
+  if (own > 0) found.unshift(...found.splice(own, 1));
+  return found;
+}
+
+/**
+ * The local POMs of the snapshot versions among `coordinates` by content hash,
+ * those that exist. A newer snapshot rewrites its POM; Maven also rewrites it
+ * unchanged at an update check, which the content hash does not count.
+ */
+async function readSnapshotPoms(coordinates?: ProjectDep[]): Promise<Record<string, string>> {
+  const snapshots = (coordinates ?? []).filter(c => c.version?.endsWith('-SNAPSHOT'));
+  if (snapshots.length === 0) return {};
+  const found: Record<string, string> = {};
+  try {
+    const repository = (await Config.getInstance()).localRepository;
+    if (!repository) return found;
+    for (const { groupId, artifactId, version } of snapshots) {
+      const pom = path.join(repository, ...groupId.split('.'), artifactId, version!, `${artifactId}-${version}.pom`);
+      const hash = hashFile(pom);
+      if (hash) found[pom] = hash;
+    }
+  } catch {
+    // No configuration: the POMs count as absent, now and when compared.
+  }
+  return found;
+}
+
+/** The SHA-1 of a file's content, or undefined when it cannot be read. */
+function hashFile(file: string): string | undefined {
+  try {
+    return crypto.createHash('sha1').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when both hold the same files with the same hashes. No record (an older sidecar) never matches. */
+function sameInputs(recorded: Record<string, string> | undefined, current: Record<string, string>): boolean {
+  if (!recorded) return false;
+  const files = Object.keys(current);
+  return Object.keys(recorded).length === files.length && files.every(f => recorded[f] === current[f]);
+}
+
+// ---------------------------------------------------------------------------
 // Declared view parsing
 // ---------------------------------------------------------------------------
 
@@ -261,12 +394,12 @@ async function parseDeclaredView(
 // Gradle declared view parser (minimal, regex-based — <50ms per NFR-8)
 // ---------------------------------------------------------------------------
 
-interface GradleParseResult {
+export interface GradleParseResult {
   projectCoordinate?: ProjectCoordinate;
   dependencies: ProjectDep[];
 }
 
-function parseGradleBuildFile(buildFile: string): GradleParseResult {
+export function parseGradleBuildFile(buildFile: string): GradleParseResult {
   let content: string;
   try {
     content = fs.readFileSync(buildFile, 'utf-8');
@@ -335,18 +468,20 @@ const MAVEN_SCOPES = new Set([
 ]);
 
 /**
- * The version and scope of a node of `mvn dependency:tree`, which reads
- * `groupId:artifactId:type[:classifier]:version[:scope]`: only the root has no
- * scope, and the type may be any (`test-jar`, `ejb-client`, ...).
+ * The version, scope and classifier of a node of `mvn dependency:tree`, which
+ * reads `groupId:artifactId:type[:classifier]:version[:scope]`: only the root
+ * has no scope, and the type may be any (`test-jar`, `ejb-client`, ...).
  */
-function mavenVersionAndScope(parts: string[]): { version?: string; scope?: string } {
+function mavenVersionAndScope(parts: string[]): { version?: string; scope?: string; classifier?: string } {
   switch (parts.length) {
     case 4:
       return { version: parts[3] };
     case 5:
-      return MAVEN_SCOPES.has(parts[4]) ? { version: parts[3], scope: parts[4] } : { version: parts[4] };
+      return MAVEN_SCOPES.has(parts[4])
+        ? { version: parts[3], scope: parts[4] }
+        : { version: parts[4], classifier: parts[3] };
     case 6:
-      return { version: parts[4], scope: parts[5] };
+      return { version: parts[4], scope: parts[5], classifier: parts[3] };
     default:
       return {};
   }
@@ -380,7 +515,7 @@ export function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradl
           const g = parts[0];
           const a = parts[1];
           const v = after.split(/[\s()]/)[0];
-          if (g && a && v && /\d/.test(v)) {
+          if (g && a && isVersion(v)) {
             const key = `${g}:${a}`;
             if (!coords.has(key)) {
               coords.set(key, { groupId: g, artifactId: a, version: v });
@@ -406,9 +541,14 @@ export function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradl
 
     let version: string | undefined;
     let scope: string | undefined;
+    let classifier: string | undefined;
 
-    if (kind === 'maven' && parts.length >= 4) {
-      ({ version, scope } = mavenVersionAndScope(parts));
+    if (kind === 'maven') {
+      // A node has at least `g:a:type:version`. A shorter token is log text
+      // that names an artifact, such as the metadata path of a failed
+      // transfer (`g:a:1.0-SNAPSHOT/maven-metadata.xml failed to transfer`).
+      if (parts.length < 4) continue;
+      ({ version, scope, classifier } = mavenVersionAndScope(parts));
     } else if (parts.length >= 5) {
       // g:a:type:v:scope (Maven) or g:a:type:v:scope:other
       if (KNOWN_PACKAGING_TYPES.has(parts[2].toLowerCase())) {
@@ -432,15 +572,20 @@ export function parseDependencyTreeOutput(output: string, kind: 'maven' | 'gradl
       version = parts[2];
     }
 
-    if (!version || !/\d/.test(version)) continue;
+    if (!isVersion(version)) continue;
 
     const key = `${g}:${a}`;
     if (!coords.has(key)) {
-      coords.set(key, { groupId: g, artifactId: a, version, scope });
+      coords.set(key, { groupId: g, artifactId: a, version, scope, ...(classifier ? { classifier } : {}) });
     }
   }
 
   return Array.from(coords.values());
+}
+
+/** A version holds a digit, and no path separator or space: those belong to a path or URL in the log. */
+function isVersion(version: string | undefined): version is string {
+  return Boolean(version) && /\d/.test(version!) && !/[/\\\s]/.test(version!);
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +621,10 @@ function maybeKickOffResolution(
   if (resolutionInFlight.has(buildFile)) return;
 
   const promise = runDependencyTree(buildFile, kind)
-    .then((result) => {
+    .then(async (result) => {
+      // Read before the context changes, so a concurrent check never sees the
+      // resolved tree without the snapshot POMs it was resolved from.
+      const snapshotPoms = result.success ? await readSnapshotPoms(result.coordinates) : {};
       if (result.success) {
         ctx.resolved = {
           coordinates: result.coordinates,
@@ -484,6 +632,8 @@ function maybeKickOffResolution(
         };
         ctx.tree = 'resolved';
         ctx.resolveError = undefined;
+        // The build files stay as read before the resolution started.
+        ctx.buildInputs = { ...ctx.buildInputs, ...snapshotPoms };
       } else {
         ctx.resolveError = result.error;
         ctx.tree = 'declared';
@@ -667,7 +817,10 @@ function getSidecarPath(buildFile: string): string {
   return path.join(SIDECAR_DIR, `${hash}.json`);
 }
 
-/** Reads the sidecar cache. Returns null if missing, invalid, or mtime mismatch. */
+/**
+ * Reads the sidecar cache. Returns null if missing, invalid, or mtime mismatch;
+ * the caller checks its build inputs.
+ */
 async function readSidecar(buildFile: string, expectedMtime: number): Promise<ProjectContext | null> {
   try {
     const sidecarPath = getSidecarPath(buildFile);

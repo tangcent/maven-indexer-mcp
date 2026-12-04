@@ -12,6 +12,8 @@ import { SourceParser } from './source_parser.js';
 import { resolveMainJar, resolveSourcesJar } from './path_helpers.js';
 import { getProjectContext } from './project_context.js';
 import type { ProjectContext, ProjectCoordinate } from './project_context.js';
+import { getProjectClasses } from './project_classes.js';
+import type { TreeJar } from './project_classes.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -200,6 +202,8 @@ function hasPinningData(ctx?: ProjectContext): boolean {
  * Project pinning (D8.3 / Req 3): if a project context is active, prefer
  * artifacts whose `groupId:artifactId` appears in the project's dependency tree.
  * The resolved-tree version wins over the declared-tree version (Req 3.2).
+ * A class is first read from the tree's own jars (`resolveFromProjectTree`);
+ * this picks among indexed artifacts when the tree does not serve it.
  *
  * The class lookup collapses versions per groupId:artifactId, so the version the
  * project actually uses is often absent from `artifacts`. `lookupExact`
@@ -780,6 +784,13 @@ async function resolveClassEntry(
     return tryResolve(pinnedArtifact, clsName, clsName, wantsSource, wantsSignatures, 'explicit');
   }
 
+  // The project's own dependency jars come before the index, unless an exact
+  // `g:a:v` pin names the artifact to read: the index path below honours it.
+  if (projectContext && !pins.some(p => p.artifact)) {
+    const fromTree = await resolveFromProjectTree(projectContext, clsName, wantsSource, wantsSignatures, pins);
+    if (fromTree) return fromTree;
+  }
+
   const exactMatch = indexer.findClass(clsName);
 
   if (exactMatch) {
@@ -832,8 +843,95 @@ async function resolveClassEntry(
   return null;
 }
 
+/**
+ * Reads the class from the jars of a project's dependency tree, the versions
+ * the project uses, in tree order (the jars of a `g:a` pin first), then from
+ * the other local version read for a dependency whose jar is not on disk.
+ * A class read at a version not known to be the project's (a stand-in, or a
+ * transitive dependency of a tree approximated from POMs) is reported as
+ * 'cache-wide' with the version read. A nested
+ * class `a.b.Outer.Inner` is not listed, as listings hold top-level classes,
+ * and is read as `a.b.Outer$Inner` from the jars of its enclosing class, as
+ * `Indexer.findEnclosingClasses` does for the index. INCLUDED_PACKAGES and
+ * EXCLUDED_PACKAGES scope the index, not this lookup.
+ *
+ * Null when the tree does not hold the class, when it cannot be read from the
+ * jars that do, or on any error (I/O, database, zip): the caller then goes
+ * through the index as it would without the tree.
+ */
+async function resolveFromProjectTree(
+  projectContext: ProjectContext,
+  clsName: string,
+  wantsSource: boolean,
+  wantsSignatures: boolean,
+  pins: CoordinatePin[],
+): Promise<{ entry: ClassEntry; policy: ResolvePolicy } | null> {
+  try {
+    const classes = await getProjectClasses(projectContext);
+    if (!classes) return null;
+    const pinned = (jar: TreeJar) => pins.some(p => p.groupId === jar.groupId && p.artifactId === jar.artifactId);
+    // Versions asked for before stand-ins, each with the jars of a pin first.
+    const rank = (jar: TreeJar) => (jar.match === 'other' ? 2 : 0) + (pinned(jar) ? 0 : 1);
+    for (const { jars, resolvedName } of treeLookups(classes, clsName)) {
+      for (const jar of [...jars].sort((a, b) => rank(a) - rank(b))) {
+        const entry = await readClassDetail(
+          { mainJar: jar.mainJar, sourcesJar: jar.sourcesJar, coordinate: `${jar.groupId}:${jar.artifactId}:${jar.version}` },
+          resolvedName, clsName, wantsSource, wantsSignatures,
+        );
+        // A version not known to be the project's is not pinned to the project.
+        if (entry) return { entry, policy: jar.match === 'project' ? 'project-pinned' : 'cache-wide' };
+      }
+    }
+  } catch {
+    // Fall back to the index.
+  }
+  return null;
+}
+
+/**
+ * The tree jars to read the class from: those listing it, else those listing
+ * a class it may be nested in, longest name first, with its binary name.
+ */
+function treeLookups(classes: Map<string, TreeJar[]>, clsName: string): { jars: TreeJar[]; resolvedName: string }[] {
+  const jars = classes.get(clsName);
+  if (jars) return [{ jars, resolvedName: clsName }];
+  const parts = clsName.split('.');
+  const lookups: { jars: TreeJar[]; resolvedName: string }[] = [];
+  for (let i = parts.length - 1; i > 0; i--) {
+    const enclosing = parts.slice(0, i).join('.');
+    const enclosingJars = classes.get(enclosing);
+    if (enclosingJars) lookups.push({ jars: enclosingJars, resolvedName: `${enclosing}$${parts.slice(i).join('$')}` });
+  }
+  return lookups;
+}
+
 async function resolveClassDetail(
   artifact: Artifact,
+  resolvedName: string,
+  displayName: string,
+  wantsSource: boolean,
+  wantsSignatures: boolean,
+): Promise<ClassEntry | null> {
+  return readClassDetail(
+    {
+      mainJar: resolveMainJar(artifact),
+      sourcesJar: artifact.hasSource ? resolveSourcesJar(artifact) : undefined,
+      coordinate: artifactCoord(artifact),
+    },
+    resolvedName, displayName, wantsSource, wantsSignatures,
+  );
+}
+
+/** The jars a class is read from, and the coordinate shown as its artifact. */
+interface ClassJars {
+  mainJar: string;
+  /** Tried first for source, when the artifact has one. */
+  sourcesJar?: string;
+  coordinate: string;
+}
+
+async function readClassDetail(
+  jars: ClassJars,
   resolvedName: string,
   displayName: string,
   wantsSource: boolean,
@@ -842,14 +940,13 @@ async function resolveClassDetail(
   const detailType = wantsSource ? 'source' : 'signatures';
 
   // Try source jar first for source/docs
-  if (wantsSource && artifact.hasSource) {
-    const sourceJarPath = resolveSourcesJar(artifact);
+  if (wantsSource && jars.sourcesJar) {
     try {
-      const detail = await SourceParser.getClassDetail(sourceJarPath, resolvedName, 'source', resolveMainJar(artifact));
+      const detail = await SourceParser.getClassDetail(jars.sourcesJar, resolvedName, 'source', jars.mainJar);
       if (detail && detail.source) {
         return {
           className: detail.className ?? displayName,
-          artifact: artifactCoord(artifact),
+          artifact: jars.coordinate,
           source: detail.source,
           language: detail.language || 'java',
         };
@@ -858,10 +955,9 @@ async function resolveClassDetail(
   }
 
   // Try main jar (decompilation fallback for source; signatures from main jar)
-  const mainJarPath = resolveMainJar(artifact);
   let detail;
   try {
-    detail = await SourceParser.getClassDetail(mainJarPath, resolvedName, detailType);
+    detail = await SourceParser.getClassDetail(jars.mainJar, resolvedName, detailType);
   } catch {
     // The class is indexed but its JAR cannot be read (deleted, corrupt, or no
     // source and no usable bytecode). Return null so the caller reports it as
@@ -872,7 +968,7 @@ async function resolveClassDetail(
   if (detail) {
     return {
       className: detail.className ?? displayName,
-      artifact: artifactCoord(artifact),
+      artifact: jars.coordinate,
       ...(wantsSignatures && detail.signatures ? { signatures: detail.signatures } : {}),
       ...(wantsSource && detail.source ? { source: detail.source, language: detail.language || 'java' } : {}),
     };
