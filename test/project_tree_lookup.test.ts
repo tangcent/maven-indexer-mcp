@@ -562,7 +562,7 @@ describe('class lookup in the project dependency tree', () => {
     });
   });
 
-  it('builds the classes of a 300-jar tree from cached listings well under a second', async () => {
+  it('builds the classes of a 300-jar tree from cached listings without opening a jar', async () => {
     const coordinates: ProjectDep[] = [];
     for (let i = 0; i < 300; i++) {
       const classes = Array.from({ length: 50 }, (_, c) => `com.example.lib${i}.C${c}`);
@@ -573,10 +573,11 @@ describe('class lookup in the project dependency tree', () => {
     const context: ProjectContext = { kind: 'maven', declared: [], tree: 'resolved', resolved: { coordinates, rawText: '' } };
     expect((await getProjectClasses(context))!.size).toBe(15_000);
 
-    // The next process: every listing is cached.
+    // The next process: every listing is cached. A time bound would not hold
+    // under a loaded test run; opening no jar is what keeps it fast.
     resetProjectClasses();
-    const start = performance.now();
+    const open = vi.spyOn(yauzl, 'open');
     expect((await getProjectClasses(context))!.size).toBe(15_000);
-    expect(performance.now() - start).toBeLessThan(1000);
+    expect(open).not.toHaveBeenCalled();
   });
 });
