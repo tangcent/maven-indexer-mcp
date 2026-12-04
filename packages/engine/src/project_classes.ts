@@ -12,10 +12,11 @@
  * the version the tree asked for. Those jars come after the jars of the exact
  * versions for every class.
  *
- * When `mvn dependency:tree` could not run, the declared view holds the direct
- * dependencies of the root POM only, often an aggregator. A Maven tree is then
- * approximated from the POMs of every module and those of the local
- * repository (`approximateTreeJars`).
+ * When the tree command (`mvn dependency:tree`, `gradle dependencies`) could
+ * not run, the declared view holds the direct dependencies of the root build
+ * file only, often an aggregator. The tree is then approximated from the build
+ * files of every module and the POMs of the local repositories
+ * (`approximateTreeJars`).
  *
  * The listing of a jar (its top-level class names, from the central directory
  * only) is cached in the `jar_listings` table and read again when the jar's
@@ -34,7 +35,7 @@ import { DB } from './db/index.js';
 import { ArtifactResolver } from './artifact_resolver.js';
 import { PomParser } from './pom_parser.js';
 import type { Dependency, PomInfo } from './pom_parser.js';
-import { findBuildFiles } from './project_context.js';
+import { findBuildFiles, parseGradleBuildFile } from './project_context.js';
 import type { Artifact } from './indexer.js';
 import type { Layout } from './path_helpers.js';
 import type { ProjectContext, ProjectDep } from './project_context.js';
@@ -82,16 +83,15 @@ let pruned = false;
 /**
  * The jars of the project's dependency tree that hold each class: the jars of
  * the versions asked for in tree order, then the stand-ins for dependencies
- * whose jar is missing, in tree order. The tree is the resolved one; for a
- * Maven project whose tree is not resolved, one approximated from the POMs on
- * disk (`approximateTreeJars`); for Gradle, the declared dependencies of a
- * concrete version. Undefined when there is no such tree. A dependency with no
- * local jar in any version is left out.
+ * whose jar is missing, in tree order. The tree is the resolved one, else one
+ * approximated from the build files of the project and the POMs on disk
+ * (`approximateTreeJars`). Undefined when there is no such tree. A dependency
+ * with no local jar in any version is left out.
  */
 export async function getProjectClasses(ctx: ProjectContext): Promise<Map<string, TreeJar[]> | undefined> {
   if (ctx.kind === 'none') return undefined;
-  const approximate = ctx.tree !== 'resolved' && ctx.kind === 'maven' && ctx.buildFile;
-  const coordinates = treeCoordinates(ctx);
+  const approximate = ctx.tree !== 'resolved' && ctx.buildFile ? ctx.kind : undefined;
+  const coordinates = approximate ? [] : treeCoordinates(ctx);
   if (!approximate && coordinates.length === 0) return undefined;
 
   const config = await Config.getInstance();
@@ -107,7 +107,7 @@ export async function getProjectClasses(ctx: ProjectContext): Promise<Map<string
   if (!classes) {
     const { localRepository, gradleRepository } = config;
     classes = (approximate
-      ? approximateTreeJars(ctx.buildFile!, localRepository, gradleRepository)
+      ? approximateTreeJars(ctx.buildFile!, approximate, localRepository, gradleRepository)
       : locateTreeJars(coordinates, localRepository, gradleRepository)
     ).then(buildClassMap);
     classMaps.set(key, classes);
@@ -125,7 +125,15 @@ export function resetProjectClasses(): void {
 /** The coordinates of the tree: resolved, else declared with a concrete version. */
 function treeCoordinates(ctx: ProjectContext): ProjectDep[] {
   const deps = ctx.tree === 'resolved' && ctx.resolved ? ctx.resolved.coordinates : ctx.declared;
-  return deps.filter(d => d.version && !d.version.includes('${'));
+  return deps.filter(d => concreteVersion(d.version));
+}
+
+/**
+ * The version when it is concrete: not missing and without a property still
+ * to interpolate (`${name}` in Maven and Gradle, `$name` in Gradle).
+ */
+function concreteVersion(version: string | undefined): string | undefined {
+  return version && !version.includes('$') ? version : undefined;
 }
 
 /** The jars of `coordinates` in tree order, each at its version, else a stand-in. */
@@ -148,24 +156,35 @@ async function locateDependency(
 }
 
 /**
- * An approximation of the dependency tree of a Maven project whose tree could
- * not be resolved (no `mvn` on the PATH, a failing build, a timeout), read
- * from the POMs on disk: the dependencies every POM of the project declares,
+ * An approximation of the dependency tree of a project whose tree could not
+ * be resolved (no `mvn` on the PATH, a failing build, a timeout of the tree
+ * command): the dependencies every build file of the project declares (each
+ * POM of a Maven project, each `*.gradle` / `*.gradle.kts` of a Gradle one),
  * in any scope, then breadth-first their compile and runtime dependencies,
- * not optional ones, read from the POM of each in the local repository. The
- * first version met for a groupId:artifactId wins, nearest first, as Maven
- * mediates; the project's own modules are left out.
+ * not optional ones, read from the POM of each in the local repositories (a
+ * Gradle cache keeps POMs next to the jars). The first version met for a
+ * groupId:artifactId wins, nearest first, as Maven mediates; the project's
+ * own modules are left out.
  *
  * Only `${project.version}`, `${version}` and `${project.parent.version}`
- * are substituted. dependencyManagement, properties, parent POMs and BOM
- * imports are not emulated, which is what `mvn dependency:tree` is for: a
- * version they would set is missing here, and the best other local version
- * stands in for it. So only a direct dependency with a literal version whose
- * jar is on disk counts as the project's version.
+ * are substituted. dependencyManagement, properties, parent POMs, BOM imports,
+ * Gradle properties and version catalogs are not emulated, which is what the
+ * tree command is for: a version they would set is missing here, and the
+ * best other local version stands in for it. So only a direct dependency
+ * with a literal version whose jar is on disk counts as the project's version.
  */
-async function approximateTreeJars(buildFile: string, mavenRepo: string, gradleRepo: string): Promise<TreeJar[]> {
-  const modules = (await mapConcurrently(findBuildFiles(buildFile, 'maven'), READ_CONCURRENCY, readPom))
-    .filter((m): m is PomInfo => Boolean(m));
+async function approximateTreeJars(
+  buildFile: string,
+  kind: 'maven' | 'gradle',
+  mavenRepo: string,
+  gradleRepo: string,
+): Promise<TreeJar[]> {
+  const modules = kind === 'maven'
+    ? (await mapConcurrently(findBuildFiles(buildFile, 'maven'), READ_CONCURRENCY, readPom))
+      .filter((m): m is PomInfo => Boolean(m))
+    : findBuildFiles(buildFile, 'gradle')
+      .filter(file => file.endsWith('.gradle') || file.endsWith('.gradle.kts'))
+      .map(readGradleBuildFile);
   const seen = new Set<string>();
   for (const m of modules) {
     if (m.groupId && m.artifactId) seen.add(`${m.groupId}:${m.artifactId}`);
@@ -189,7 +208,7 @@ async function approximateTreeJars(buildFile: string, mavenRepo: string, gradleR
           ...(d.classifier ? { classifier: d.classifier } : {}),
         },
         direct,
-        literal: Boolean(d.version) && !d.version!.includes('${'),
+        literal: Boolean(concreteVersion(d.version)),
       });
     }
   };
@@ -200,7 +219,7 @@ async function approximateTreeJars(buildFile: string, mavenRepo: string, gradleR
     const current = level;
     level = [];
     const walked = await mapConcurrently(current, READ_CONCURRENCY, async ({ dep, direct, literal }) => {
-      const version = dep.version && !dep.version.includes('${') ? dep.version : undefined;
+      const version = concreteVersion(dep.version);
       const jar = await locateDependency(dep, version, direct && literal ? 'project' : 'exact', mavenRepo, gradleRepo);
       // The dependencies of the version asked for, when its POM is on disk, else of the version read.
       const pom = (version && locatePom(dep, version, mavenRepo, gradleRepo))
@@ -222,6 +241,23 @@ function substituteVersion(version: string | undefined, pom: PomInfo): string | 
   if (pom.version) substituted = substituted.replace(/\$\{(?:project\.version|pom\.version|version)\}/g, pom.version);
   if (pom.parentVersion) substituted = substituted.replace(/\$\{(?:project\.)?parent\.version\}/g, pom.parentVersion);
   return substituted;
+}
+
+/**
+ * The dependencies a Gradle build file declares as `g:a:v` strings, shaped as
+ * a POM; `project(':x')` entries name modules, not coordinates.
+ */
+function readGradleBuildFile(file: string): PomInfo {
+  const { projectCoordinate, dependencies } = parseGradleBuildFile(file);
+  return {
+    ...projectCoordinate,
+    dependencies: dependencies.map(d => ({
+      groupId: d.groupId,
+      artifactId: d.artifactId,
+      ...(d.version ? { version: d.version } : {}),
+      ...(d.scope ? { scope: d.scope } : {}),
+    })),
+  };
 }
 
 /** The parsed POM, or undefined when it cannot be read. */

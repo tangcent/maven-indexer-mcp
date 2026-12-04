@@ -394,12 +394,12 @@ async function parseDeclaredView(
 // Gradle declared view parser (minimal, regex-based — <50ms per NFR-8)
 // ---------------------------------------------------------------------------
 
-interface GradleParseResult {
+export interface GradleParseResult {
   projectCoordinate?: ProjectCoordinate;
   dependencies: ProjectDep[];
 }
 
-function parseGradleBuildFile(buildFile: string): GradleParseResult {
+export function parseGradleBuildFile(buildFile: string): GradleParseResult {
   let content: string;
   try {
     content = fs.readFileSync(buildFile, 'utf-8');

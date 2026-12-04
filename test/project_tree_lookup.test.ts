@@ -409,6 +409,93 @@ describe('class lookup in the project dependency tree', () => {
     });
   });
 
+  /**
+   * A Gradle project whose `gradle dependencies` did not finish: its tree is
+   * approximated from the build files of its modules, then from the POMs the
+   * Gradle cache keeps next to the jars.
+   */
+  describe('when the tree of a Gradle project cannot be resolved', () => {
+    /** A file in its own hash directory of the Gradle cache, as Gradle stores each file. */
+    function cached(coordinate: string, hash: string, name: string, write: (file: string) => void): void {
+      const [groupId, artifactId, version] = coordinate.split(':');
+      const file = path.join(gradleDir, groupId, artifactId, version, hash, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      write(file);
+    }
+
+    async function gradleProject(name: string): Promise<string> {
+      const dir = path.join(tmpDir, 'projects', name);
+      const files: Record<string, string> = {
+        'settings.gradle.kts': 'rootProject.name = "gapp"\ninclude("sub")\n',
+        'build.gradle.kts': 'plugins { java }\n' +
+          'val vlibVersion: String by project\n' +
+          'dependencies {\n' +
+          '    implementation("com.example:gsdk:1.0.0")\n' +
+          '    implementation("com.example:vlib:$vlibVersion")\n' +
+          '    implementation(project(":sub"))\n' +
+          '}\n',
+        'sub/build.gradle.kts': 'dependencies {\n    api("com.example:sub-dep:1.0.0")\n}\n',
+      };
+      for (const [file, content] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), content);
+      }
+      const buildFile = path.join(dir, 'build.gradle.kts');
+      const sidecar = sidecarPathFor(buildFile);
+      sidecars.push(sidecar);
+      fs.mkdirSync(SIDECAR_DIR, { recursive: true });
+      fs.writeFileSync(sidecar, JSON.stringify({
+        kind: 'gradle',
+        buildFile,
+        buildFileMtime: fs.statSync(buildFile).mtimeMs,
+        buildInputs: await readBuildInputs(buildFile, 'gradle'),
+        // What the declared view reads from the root build file.
+        declared: [
+          { groupId: 'com.example', artifactId: 'gsdk', version: '1.0.0', scope: 'compile' },
+          { groupId: 'com.example', artifactId: 'vlib', version: '$vlibVersion', scope: 'compile' },
+        ],
+        tree: 'declared',
+        resolveError: 'Process timed out after 60000ms',
+        lastResolveAttempt: Date.now(),
+      }));
+      return dir;
+    }
+
+    beforeEach(() => {
+      cached('com.example:gsdk:1.0.0', 'a1', 'gsdk-1.0.0.jar', f => writeJar(f, { 'com/example/gsdk/Api.class': 'x' }));
+      cached('com.example:gsdk:1.0.0', 'b2', 'gsdk-1.0.0-sources.jar', f => writeJar(f, { 'com/example/gsdk/Api.java': source('com.example.gsdk.Api', 'Api.') }));
+      cached('com.example:gsdk:1.0.0', 'c3', 'gsdk-1.0.0.pom', f => fs.writeFileSync(f,
+        '<project><groupId>com.example</groupId><artifactId>gsdk</artifactId><version>1.0.0</version><dependencies>' +
+        '<dependency><groupId>com.example</groupId><artifactId>gbase</artifactId><version>1.0.0</version><scope>runtime</scope></dependency>' +
+        '</dependencies></project>'));
+      cached('com.example:gbase:1.0.0', 'd4', 'gbase-1.0.0.jar', f => writeJar(f, { 'com/example/gbase/Dto.class': 'x' }));
+      cached('com.example:gbase:1.0.0', 'e5', 'gbase-1.0.0-sources.jar', f => writeJar(f, { 'com/example/gbase/Dto.java': source('com.example.gbase.Dto', 'Dto.') }));
+      mavenJar('com.example:vlib:2.0.0', ['com.example.VLib'], { 'com.example.VLib': source('com.example.VLib', 'VLib.') });
+      mavenJar('com.example:sub-dep:1.0.0', ['com.example.SubDep'], { 'com.example.SubDep': source('com.example.SubDep', 'SubDep.') });
+    });
+
+    const policy = async (className: string, dir: string) => (await read(className, dir))._meta.resolved[className];
+
+    it('reads a class of a dependency found through a POM of the Gradle cache, unpinned', async () => {
+      const dir = await gradleProject('transitive');
+      const result = await read('com.example.gbase.Dto', dir);
+      expect(result._meta.project).toMatchObject({ kind: 'gradle', tree: 'declared' });
+      expect(result._meta.resolved['com.example.gbase.Dto']).toEqual({ artifact: 'com.example:gbase:1.0.0', policy: 'cache-wide' });
+      expect(result.classes[0].source).toContain('Dto.');
+    });
+
+    it('pins the direct dependencies of every build file with a literal version', async () => {
+      const dir = await gradleProject('direct');
+      expect(await policy('com.example.gsdk.Api', dir)).toEqual({ artifact: 'com.example:gsdk:1.0.0', policy: 'project-pinned' });
+      expect(await policy('com.example.SubDep', dir)).toEqual({ artifact: 'com.example:sub-dep:1.0.0', policy: 'project-pinned' });
+    });
+
+    it('reads a dependency whose version is a Gradle property from a local version', async () => {
+      const dir = await gradleProject('property-version');
+      expect(await policy('com.example.VLib', dir)).toEqual({ artifact: 'com.example:vlib:2.0.0', policy: 'cache-wide' });
+    });
+  });
+
   it('skips a dependency whose jar is not in the repositories', async () => {
     mavenJar('com.example:lib:1.0.0', ['com.example.Present'], { 'com.example.Present': source('com.example.Present', 'Present.') });
     const dir = await project('missing', { resolved: [dep('com.example:missing:1.0.0'), dep('com.example:lib:1.0.0')] });
