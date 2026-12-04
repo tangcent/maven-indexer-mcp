@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { Indexer, Config, DB, explore } from '@maven-indexer/engine';
 import { buildArtifact, createTempWorkspace } from './helpers/fixture.js';
+import { isResourcePath } from '../packages/engine/src/explore.js';
 
 /**
  * Behaviour tests for the composed `explore` query: identifier classification
@@ -177,5 +178,50 @@ describe('explore', () => {
     });
     expect(result._meta.project.kind).toBe('none');
     expect(result._meta.project.resolution).toBe('cache-wide');
+  });
+
+  it('reads a class whose simple name is a resource extension as a class', async () => {
+    buildArtifact(repoDir, 'com.example', 'json-like', '1.0.0', 'com.example.json.JSON');
+    buildArtifact(repoDir, 'com.example', 'service-like', '1.0.0', 'com.example.Service');
+    await Indexer.getInstance().index();
+
+    const result = await explore({ identifiers: ['com.example.json.JSON', 'com.example.Service'] });
+
+    expect(result.classes.map(c => c.className).sort()).toEqual(['com.example.Service', 'com.example.json.JSON']);
+    expect(result._meta.unresolved).toEqual([]);
+  });
+
+  it('reports a class named like a resource extension as unresolved when no jar holds it', async () => {
+    const result = await explore({ identifiers: ['com.example.Yaml'] });
+
+    expect(result.classes).toEqual([]);
+    expect(result._meta.unresolved).toEqual(['com.example.Yaml']);
+  });
+});
+
+describe('isResourcePath', () => {
+  it.each([
+    'application.yml',
+    'log4j2.properties',
+    'schema.proto',
+    'MANIFEST.MF',
+    'mapper/UserMapper.xml',
+    'META-INF/spring.factories',
+    'META-INF/services/com.example.Greeter',
+  ])('takes %s for a resource', (id) => {
+    expect(isResourcePath(id)).toBe(true);
+  });
+
+  it.each([
+    'com.alibaba.fastjson.JSON',
+    'org.yaml.snakeyaml.Yaml',
+    'com.example.Xml',
+    'com.example.Properties',
+    'com.example.Service',
+    'io.vavr.collection.List',
+    'org.springframework.test.context.jdbc.Sql',
+    'com.example.Greeter',
+  ])('takes %s for a class', (id) => {
+    expect(isResourcePath(id)).toBe(false);
   });
 });
