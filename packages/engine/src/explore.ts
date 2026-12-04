@@ -127,11 +127,14 @@ function isCoordinate(s: string): boolean {
  * means resource; anything else falls through to the class/method heuristic.
  * Checked before `parseTarget` so resource paths are no longer mis-split into
  * "package + method".
+ *
+ * Extensions match with their case: resource files use them as listed, while a
+ * class name starts with an upper-case letter, so `com.alibaba.fastjson.JSON`
+ * or `org.yaml.snakeyaml.Yaml` stays a class.
  */
-function isResourcePath(s: string): boolean {
+export function isResourcePath(s: string): boolean {
   if (s.includes('/')) return true;
-  const lower = s.toLowerCase();
-  return RESOURCE_EXTENSIONS.some(ext => lower.endsWith(ext));
+  return RESOURCE_EXTENSIONS.some(ext => s.endsWith(ext));
 }
 
 /** Parse `Class.method` target — method names start lowercase, class names uppercase. */
