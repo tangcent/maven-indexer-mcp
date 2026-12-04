@@ -465,7 +465,7 @@ describe('class lookup in the project dependency tree', () => {
     });
     expect([...classes!.keys()]).toEqual(['com.example.Top', 'com.example.sub.Second']);
     expect(classes!.get('com.example.Top')).toEqual([
-      { groupId: 'com.example', artifactId: 'mixed', version: '1.0.0', mainJar: jar, projectVersion: true, standIn: false },
+      { groupId: 'com.example', artifactId: 'mixed', version: '1.0.0', mainJar: jar, match: 'project' },
     ]);
   });
 

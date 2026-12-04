@@ -64,18 +64,7 @@ export class PomParser {
         projectCoordinate: ProjectCoordinate;
         dependencies: ProjectDep[];
     }> {
-        const content = await fs.readFile(pomPath, 'utf-8');
-        const xml = await parseStringPromise(content, { explicitArray: false, trim: true });
-        const project = xml?.project;
-        if (!project) throw new Error('Invalid POM: no <project> root element');
-
-        // Project coordinate — inherit groupId/version from <parent> if absent.
-        // artifactId does NOT inherit (the project's own artifactId is always its own).
-        const parent = project.parent;
-        const groupId = project.groupId ?? parent?.groupId;
-        const artifactId = project.artifactId; // does NOT inherit from parent
-        const version = project.version ?? parent?.version;
-
+        const { groupId, artifactId, version, dependencies } = await PomParser.parse(pomPath);
         if (!groupId || !artifactId || !version) {
             throw new Error(
                 'Invalid POM: missing groupId/artifactId/version (and no parent to inherit from)'
@@ -83,23 +72,12 @@ export class PomParser {
         }
 
         const projectCoordinate: ProjectCoordinate = { groupId, artifactId, version };
-
-        // Reuse the same dependency-parsing logic as parse().
-        const deps: ProjectDep[] = [];
-        const rawDeps = project.dependencies?.dependency;
-        if (rawDeps) {
-            const depArray = Array.isArray(rawDeps) ? rawDeps : [rawDeps];
-            for (const dep of depArray) {
-                if (!dep.groupId || !dep.artifactId) continue;
-                deps.push({
-                    groupId: dep.groupId,
-                    artifactId: dep.artifactId,
-                    version: dep.version,
-                    scope: dep.scope,
-                });
-            }
-        }
-
+        const deps: ProjectDep[] = dependencies.map(d => ({
+            groupId: d.groupId,
+            artifactId: d.artifactId,
+            version: d.version,
+            scope: d.scope,
+        }));
         return { projectCoordinate, dependencies: deps };
     }
 }

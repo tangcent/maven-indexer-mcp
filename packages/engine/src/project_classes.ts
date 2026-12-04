@@ -50,19 +50,16 @@ export interface TreeJar {
   /** Present when the sources jar of the version exists. */
   sourcesJar?: string;
   /**
-   * True when a class read from this jar is read at the version the project
-   * uses: a version the resolved tree names, or the literal version a POM of
-   * the project declares for a direct dependency. False for the transitive
-   * dependencies of an approximated tree and for a stand-in.
+   * How the jar's version matches the project:
+   * - `project`: the version the project uses, one the resolved tree names or
+   *   the literal version a POM of the project declares for a direct dependency;
+   * - `exact`: the version asked for, not known to be the project's, as for a
+   *   transitive dependency of an approximated tree;
+   * - `other`: another local version standing in for the one asked for, whose
+   *   jar is not on disk, or for a dependency whose version is not known.
    */
-  projectVersion: boolean;
-  /**
-   * True when this is another local version standing in for the one asked
-   * for, whose jar is not on disk, or for a dependency whose version is not
-   * known (an approximated tree).
-   */
-  standIn: boolean;
-  /** The version asked for, when this jar stands in for a named version. */
+  match: 'project' | 'exact' | 'other';
+  /** The version asked for, when another version stands in for a named one. */
   requestedVersion?: string;
 }
 
@@ -131,15 +128,23 @@ function treeCoordinates(ctx: ProjectContext): ProjectDep[] {
   return deps.filter(d => d.version && !d.version.includes('${'));
 }
 
-/** The jars of `coordinates`, each at its version, else a stand-in. */
+/** The jars of `coordinates` in tree order, each at its version, else a stand-in. */
 async function locateTreeJars(coordinates: ProjectDep[], mavenRepo: string, gradleRepo: string): Promise<TreeJar[]> {
-  const jars: TreeJar[] = [];
-  for (const dep of coordinates) {
-    const found = locateJar(dep, dep.version!, mavenRepo, gradleRepo);
-    const jar = found ? { ...found.jar, projectVersion: true } : await locateOtherVersion(dep, mavenRepo, gradleRepo);
-    if (jar) jars.push(jar);
-  }
-  return jars;
+  const jars = await mapConcurrently(coordinates, READ_CONCURRENCY,
+    dep => locateDependency(dep, dep.version, 'project', mavenRepo, gradleRepo));
+  return jars.filter((jar): jar is TreeJar => Boolean(jar));
+}
+
+/** The jar of a dependency at `version`, matching as `match`, else another local version standing in for it. */
+async function locateDependency(
+  dep: ProjectDep,
+  version: string | undefined,
+  match: 'project' | 'exact',
+  mavenRepo: string,
+  gradleRepo: string,
+): Promise<TreeJar | undefined> {
+  const found = version ? locateJar(dep, version, mavenRepo, gradleRepo) : undefined;
+  return found ? { ...found.jar, match } : locateOtherVersion(dep, mavenRepo, gradleRepo);
 }
 
 /**
@@ -196,10 +201,7 @@ async function approximateTreeJars(buildFile: string, mavenRepo: string, gradleR
     level = [];
     const walked = await mapConcurrently(current, READ_CONCURRENCY, async ({ dep, direct, literal }) => {
       const version = dep.version && !dep.version.includes('${') ? dep.version : undefined;
-      const found = version ? locateJar(dep, version, mavenRepo, gradleRepo) : undefined;
-      const jar = found
-        ? { ...found.jar, projectVersion: direct && literal }
-        : await locateOtherVersion(dep, mavenRepo, gradleRepo);
+      const jar = await locateDependency(dep, version, direct && literal ? 'project' : 'exact', mavenRepo, gradleRepo);
       // The dependencies of the version asked for, when its POM is on disk, else of the version read.
       const pom = (version && locatePom(dep, version, mavenRepo, gradleRepo))
         || (jar && locatePom(dep, jar.version, mavenRepo, gradleRepo));
@@ -231,30 +233,14 @@ async function readPom(file: string): Promise<PomInfo | undefined> {
   }
 }
 
-/** The POM of a version: in its Maven directory, else in a hash directory of the Gradle cache. */
+/** The POM of a version. */
 function locatePom(dep: ProjectDep, version: string, mavenRepo: string, gradleRepo: string): string | undefined {
-  const name = `${dep.artifactId}-${version}.pom`;
-  if (mavenRepo) {
-    const pom = path.join(mavenRepo, ...dep.groupId.split('.'), dep.artifactId, version, name);
-    if (fileStat(pom)) return pom;
-  }
-  if (gradleRepo) {
-    const dir = path.join(gradleRepo, dep.groupId, dep.artifactId, version);
-    try {
-      for (const hash of fs.readdirSync(dir)) {
-        const pom = path.join(dir, hash, name);
-        if (fileStat(pom)) return pom;
-      }
-    } catch {
-      // Not in the Gradle cache.
-    }
-  }
-  return undefined;
+  return findVersionFile(dep.groupId, dep.artifactId, version, `${dep.artifactId}-${version}.pom`, mavenRepo, gradleRepo)?.file;
 }
 
 async function buildClassMap(treeJars: TreeJar[]): Promise<Map<string, TreeJar[]>> {
   // A class of a version asked for is never shadowed by a stand-in's jar.
-  const jars = [...treeJars.filter(j => !j.standIn), ...treeJars.filter(j => j.standIn)];
+  const jars = [...treeJars.filter(j => j.match !== 'other'), ...treeJars.filter(j => j.match === 'other')];
   const listings = await readListings(jars.map(j => j.mainJar));
 
   const classes = new Map<string, TreeJar[]>();
@@ -269,12 +255,9 @@ async function buildClassMap(treeJars: TreeJar[]): Promise<Map<string, TreeJar[]
 }
 
 /**
- * The jar of a dependency: `<group path>/<artifact>/<version>/<artifact>-<version>[-<classifier>].jar`
- * in the Maven repository, else `<group>/<artifact>/<version>/<hash>/` of the
- * same name in the Gradle cache, the newest one when several hash directories
- * hold it (a snapshot updated in place). The sources jar sits in the same
- * directory (Maven) or in a hash directory of the same version (Gradle).
- * A dependency without a jar (a POM, a BOM, one never downloaded) is undefined.
+ * The jar `<artifact>-<version>[-<classifier>].jar` of a dependency, with the
+ * sources jar of the same repository. A dependency without a jar (a POM, a
+ * BOM, one never downloaded) is undefined.
  */
 function locateJar(
   dep: ProjectDep,
@@ -284,45 +267,56 @@ function locateJar(
 ): { jar: TreeJar; layout: Layout } | undefined {
   const { groupId, artifactId, classifier } = dep;
   const base = `${artifactId}-${version}`;
-  const jarName = classifier ? `${base}-${classifier}.jar` : `${base}.jar`;
-  const sourcesName = `${base}-sources.jar`;
-  const jar = (mainJar: string, sourcesJar?: string): TreeJar => ({
-    groupId, artifactId, version,
-    ...(classifier ? { classifier } : {}),
-    mainJar,
-    ...(sourcesJar ? { sourcesJar } : {}),
-    projectVersion: false,
-    standIn: false,
-  });
+  const main = findVersionFile(groupId, artifactId, version, classifier ? `${base}-${classifier}.jar` : `${base}.jar`, mavenRepo, gradleRepo);
+  if (!main) return undefined;
+  const sources = main.layout === 'maven'
+    ? findVersionFile(groupId, artifactId, version, `${base}-sources.jar`, mavenRepo, '')
+    : findVersionFile(groupId, artifactId, version, `${base}-sources.jar`, '', gradleRepo);
+  return {
+    jar: {
+      groupId, artifactId, version,
+      ...(classifier ? { classifier } : {}),
+      mainJar: main.file,
+      ...(sources ? { sourcesJar: sources.file } : {}),
+      match: 'exact',
+    },
+    layout: main.layout,
+  };
+}
 
+/**
+ * A file of a version: `<group path>/<artifact>/<version>/<name>` in the Maven
+ * repository, else `<group>/<artifact>/<version>/<hash>/<name>` in the Gradle
+ * cache, the newest one when several hash directories hold it (a snapshot
+ * updated in place). An empty repository path is not looked at.
+ */
+function findVersionFile(
+  groupId: string,
+  artifactId: string,
+  version: string,
+  name: string,
+  mavenRepo: string,
+  gradleRepo: string,
+): { file: string; layout: Layout } | undefined {
   if (mavenRepo) {
-    const dir = path.join(mavenRepo, ...groupId.split('.'), artifactId, version);
-    const mainJar = path.join(dir, jarName);
-    if (fileStat(mainJar)) {
-      const sourcesJar = path.join(dir, sourcesName);
-      return { jar: jar(mainJar, fileStat(sourcesJar) ? sourcesJar : undefined), layout: 'maven' };
-    }
+    const file = path.join(mavenRepo, ...groupId.split('.'), artifactId, version, name);
+    if (fileStat(file)) return { file, layout: 'maven' };
   }
-
   if (gradleRepo) {
     const dir = path.join(gradleRepo, groupId, artifactId, version);
-    let hashDirs: string[];
+    let hashDirs: string[] = [];
     try {
       hashDirs = fs.readdirSync(dir);
     } catch {
-      return undefined;
+      // Not in the Gradle cache.
     }
-    const newest = (name: string): string | undefined => {
-      let found: { file: string; mtime: number } | undefined;
-      for (const hash of hashDirs) {
-        const file = path.join(dir, hash, name);
-        const stat = fileStat(file);
-        if (stat && (!found || stat.mtimeMs > found.mtime)) found = { file, mtime: stat.mtimeMs };
-      }
-      return found?.file;
-    };
-    const mainJar = newest(jarName);
-    if (mainJar) return { jar: jar(mainJar, newest(sourcesName)), layout: 'gradle' };
+    let newest: { file: string; mtime: number } | undefined;
+    for (const hash of hashDirs) {
+      const file = path.join(dir, hash, name);
+      const stat = fileStat(file);
+      if (stat && (!newest || stat.mtimeMs > newest.mtime)) newest = { file, mtime: stat.mtimeMs };
+    }
+    if (newest) return { file: newest.file, layout: 'gradle' };
   }
   return undefined;
 }
@@ -368,8 +362,7 @@ async function locateOtherVersion(dep: ProjectDep, mavenRepo: string, gradleRepo
   const best = await ArtifactResolver.resolveBestArtifact([...candidates.keys()]);
   return best && {
     ...candidates.get(best)!,
-    projectVersion: false,
-    standIn: true,
+    match: 'other',
     ...(dep.version ? { requestedVersion: dep.version } : {}),
   };
 }

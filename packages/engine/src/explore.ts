@@ -868,7 +868,7 @@ async function resolveFromProjectTree(
     if (!classes) return null;
     const pinned = (jar: TreeJar) => pins.some(p => p.groupId === jar.groupId && p.artifactId === jar.artifactId);
     // Versions asked for before stand-ins, each with the jars of a pin first.
-    const rank = (jar: TreeJar) => (jar.standIn ? 2 : 0) + (pinned(jar) ? 0 : 1);
+    const rank = (jar: TreeJar) => (jar.match === 'other' ? 2 : 0) + (pinned(jar) ? 0 : 1);
     for (const { jars, resolvedName } of treeLookups(classes, clsName)) {
       for (const jar of [...jars].sort((a, b) => rank(a) - rank(b))) {
         const entry = await readClassDetail(
@@ -876,7 +876,7 @@ async function resolveFromProjectTree(
           resolvedName, clsName, wantsSource, wantsSignatures,
         );
         // A version not known to be the project's is not pinned to the project.
-        if (entry) return { entry, policy: jar.projectVersion ? 'project-pinned' : 'cache-wide' };
+        if (entry) return { entry, policy: jar.match === 'project' ? 'project-pinned' : 'cache-wide' };
       }
     }
   } catch {
