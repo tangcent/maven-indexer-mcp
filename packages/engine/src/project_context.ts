@@ -265,12 +265,26 @@ export async function readBuildInputs(
  * and `gradle/libs.versions.toml` (Gradle), found under its directory.
  */
 function readBuildFiles(buildFile: string, kind: 'maven' | 'gradle'): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const file of findBuildFiles(buildFile, kind)) {
+    const hash = hashFile(file);
+    if (hash) found[file] = hash;
+  }
+  return found;
+}
+
+/**
+ * The build files under the directory of `buildFile`, as `readBuildFiles`
+ * names them, `buildFile` first. Hidden directories and NON_BUILD_DIRS are
+ * not entered.
+ */
+export function findBuildFiles(buildFile: string, kind: 'maven' | 'gradle'): string[] {
   const isBuildFile = (dir: string, name: string): boolean => kind === 'maven'
     ? name === 'pom.xml'
     : name.endsWith('.gradle') || name.endsWith('.gradle.kts') || name === 'gradle.properties'
       || (name === 'libs.versions.toml' && path.basename(dir) === 'gradle');
 
-  const found: Record<string, string> = {};
+  const found: string[] = [];
   const walk = (dir: string): void => {
     let entries: fs.Dirent[];
     try {
@@ -283,13 +297,13 @@ function readBuildFiles(buildFile: string, kind: 'maven' | 'gradle'): Record<str
       if (entry.isDirectory()) {
         if (!entry.name.startsWith('.') && !NON_BUILD_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
       } else if (entry.isFile() && isBuildFile(dir, entry.name)) {
-        const file = path.join(dir, entry.name);
-        const hash = hashFile(file);
-        if (hash) found[file] = hash;
+        found.push(path.join(dir, entry.name));
       }
     }
   };
   walk(path.dirname(buildFile));
+  const own = found.indexOf(buildFile);
+  if (own > 0) found.unshift(...found.splice(own, 1));
   return found;
 }
 

@@ -843,8 +843,10 @@ async function resolveClassEntry(
 /**
  * Reads the class from the jars of a project's dependency tree, the versions
  * the project uses, in tree order (the jars of a `g:a` pin first), then from
- * the other local version read for a dependency whose jar is not on disk,
- * reported as 'cache-wide' with the version read. A nested
+ * the other local version read for a dependency whose jar is not on disk.
+ * A class read at a version not known to be the project's (a stand-in, or a
+ * transitive dependency of a tree approximated from POMs) is reported as
+ * 'cache-wide' with the version read. A nested
  * class `a.b.Outer.Inner` is not listed, as listings hold top-level classes,
  * and is read as `a.b.Outer$Inner` from the jars of its enclosing class, as
  * `Indexer.findEnclosingClasses` does for the index. INCLUDED_PACKAGES and
@@ -865,16 +867,16 @@ async function resolveFromProjectTree(
     const classes = await getProjectClasses(projectContext);
     if (!classes) return null;
     const pinned = (jar: TreeJar) => pins.some(p => p.groupId === jar.groupId && p.artifactId === jar.artifactId);
-    // Exact versions before other local versions, each with the jars of a pin first.
-    const rank = (jar: TreeJar) => (jar.requestedVersion ? 2 : 0) + (pinned(jar) ? 0 : 1);
+    // Versions asked for before stand-ins, each with the jars of a pin first.
+    const rank = (jar: TreeJar) => (jar.standIn ? 2 : 0) + (pinned(jar) ? 0 : 1);
     for (const { jars, resolvedName } of treeLookups(classes, clsName)) {
       for (const jar of [...jars].sort((a, b) => rank(a) - rank(b))) {
         const entry = await readClassDetail(
           { mainJar: jar.mainJar, sourcesJar: jar.sourcesJar, coordinate: `${jar.groupId}:${jar.artifactId}:${jar.version}` },
           resolvedName, clsName, wantsSource, wantsSignatures,
         );
-        // Another version than the project's is not pinned to the project.
-        if (entry) return { entry, policy: jar.requestedVersion ? 'cache-wide' : 'project-pinned' };
+        // A version not known to be the project's is not pinned to the project.
+        if (entry) return { entry, policy: jar.projectVersion ? 'project-pinned' : 'cache-wide' };
       }
     }
   } catch {

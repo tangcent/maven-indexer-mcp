@@ -10,9 +10,15 @@ export interface Dependency {
     version?: string;
     scope?: string;
     optional?: boolean;
+    classifier?: string;
 }
 
 export interface PomInfo {
+    /** The POM's own coordinate as written; groupId and version inherit from `<parent>`. */
+    groupId?: string;
+    artifactId?: string;
+    version?: string;
+    parentVersion?: string;
     dependencies: Dependency[];
 }
 
@@ -20,8 +26,9 @@ export class PomParser {
     public static async parse(pomPath: string): Promise<PomInfo> {
         const content = await fs.readFile(pomPath, 'utf-8');
         const xml = await parseStringPromise(content, { explicitArray: false, trim: true });
+        const project = xml?.project;
         const deps: Dependency[] = [];
-        const rawDeps = xml?.project?.dependencies?.dependency;
+        const rawDeps = project?.dependencies?.dependency;
         if (rawDeps) {
             const depArray = Array.isArray(rawDeps) ? rawDeps : [rawDeps];
             for (const dep of depArray) {
@@ -32,10 +39,19 @@ export class PomParser {
                     version: dep.version,
                     scope: dep.scope,
                     optional: dep.optional === 'true',
+                    ...(typeof dep.classifier === 'string' && dep.classifier ? { classifier: dep.classifier } : {}),
                 });
             }
         }
-        return { dependencies: deps };
+        const text = (value: unknown): string | undefined => (typeof value === 'string' && value ? value : undefined);
+        const parent = project?.parent;
+        return {
+            groupId: text(project?.groupId) ?? text(parent?.groupId),
+            artifactId: text(project?.artifactId),
+            version: text(project?.version) ?? text(parent?.version),
+            parentVersion: text(parent?.version),
+            dependencies: deps,
+        };
     }
 
     /**

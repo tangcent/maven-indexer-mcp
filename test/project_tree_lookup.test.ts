@@ -142,13 +142,18 @@ describe('class lookup in the project dependency tree', () => {
   /**
    * A project whose sidecar holds its dependency tree: resolved, or the
    * declared view after a resolution that failed moments ago, so no build
-   * tool runs.
+   * tool runs. `poms` are its POMs by path in the project (`pom.xml` replaces
+   * the root POM).
    */
-  async function project(name: string, tree: { resolved?: ProjectDep[]; declared?: ProjectDep[] }): Promise<string> {
+  async function project(name: string, tree: { resolved?: ProjectDep[]; declared?: ProjectDep[] }, poms: Record<string, string> = {}): Promise<string> {
     const dir = path.join(tmpDir, 'projects', name);
     fs.mkdirSync(dir, { recursive: true });
     const pom = path.join(dir, 'pom.xml');
     fs.writeFileSync(pom, '<project><groupId>com.example</groupId><artifactId>app</artifactId><version>1.0.0</version></project>');
+    for (const [file, content] of Object.entries(poms)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), content);
+    }
     const sidecar = sidecarPathFor(pom);
     sidecars.push(sidecar);
     fs.mkdirSync(SIDECAR_DIR, { recursive: true });
@@ -277,23 +282,131 @@ describe('class lookup in the project dependency tree', () => {
     expect(entry.source).not.toContain('decompiledMarker() {');
   });
 
-  it('reads the declared dependencies of a concrete version when the tree is not resolved', async () => {
-    mavenJar('com.example:lib:1.0.0', ['com.example.Declared'], { 'com.example.Declared': source('com.example.Declared', 'Declared.') });
-    // A directory named after the unresolved property: it is not looked at.
-    mavenJar('com.example:other:${other.version}', ['com.example.Unversioned'],
-      { 'com.example.Unversioned': source('com.example.Unversioned', 'Unversioned.') });
-    const dir = await project('declared', {
-      declared: [
-        dep('com.example:lib:1.0.0'),
-        dep('com.example:other:${other.version}'),
-        { groupId: 'com.example', artifactId: 'managed' },
-      ],
+  /**
+   * Without a resolved tree (no `mvn` on the PATH, a failing build), the tree
+   * of a Maven project is approximated from its POMs and those of the local
+   * repository: an aggregator root declares next to nothing, its modules
+   * declare the dependencies, mostly without versions, and the classes a
+   * caller asks for often sit in their dependencies.
+   */
+  describe('when the tree cannot be resolved', () => {
+    interface DepSpec { coordinate: string; scope?: string; optional?: boolean }
+
+    function pom(coordinate: string, deps: DepSpec[] = [], parent?: string): string {
+      const [groupId, artifactId, version] = coordinate.split(':');
+      const gav = (g: string, a: string, v?: string) =>
+        `<groupId>${g}</groupId><artifactId>${a}</artifactId>${v ? `<version>${v}</version>` : ''}`;
+      const parentXml = parent ? `<parent>${gav(...(parent.split(':') as [string, string, string]))}</parent>` : '';
+      const depsXml = deps.map(({ coordinate: c, scope, optional }) => {
+        const [g, a, v] = c.split(':');
+        return `<dependency>${gav(g, a, v)}${scope ? `<scope>${scope}</scope>` : ''}${optional ? '<optional>true</optional>' : ''}</dependency>`;
+      }).join('');
+      return `<project><modelVersion>4.0.0</modelVersion>${parentXml}` +
+        `${groupId ? `<groupId>${groupId}</groupId>` : ''}<artifactId>${artifactId}</artifactId>${version ? `<version>${version}</version>` : ''}` +
+        `<dependencies>${depsXml}</dependencies></project>`;
+    }
+
+    /** A jar with its sources jar in the Maven repository, and a POM declaring `deps`. */
+    function installed(coordinate: string, className: string, deps: DepSpec[] = []): void {
+      mavenJar(coordinate, [className], { [className]: source(className, `From ${coordinate}.`) });
+      const [groupId, artifactId, version] = coordinate.split(':');
+      fs.writeFileSync(path.join(repoDir, ...groupId.split('.'), artifactId, version, `${artifactId}-${version}.pom`), pom(coordinate, deps));
+    }
+
+    const PARENT = 'com.acme:app:1.0.0';
+
+    /** An aggregator root and two modules, as `mvn dependency:tree` would have read them. */
+    async function multiModule(name: string, tree: { resolved?: ProjectDep[] } = {}): Promise<string> {
+      return project(name, { ...tree, declared: [dep('com.example:root-dep:1.0.0')] }, {
+        'pom.xml': pom(PARENT, [{ coordinate: 'com.example:root-dep:1.0.0' }]),
+        'app-api/pom.xml': pom(':app-api', [
+          { coordinate: 'com.example:sdk' }, // the version comes from a parent or BOM it does not emulate
+          { coordinate: 'com.example:literal:2.0.0' },
+          { coordinate: 'com.example:by-property:${project.version}' },
+          { coordinate: 'com.example:test-kit:1.0.0', scope: 'test' },
+        ], PARENT),
+        'app-server/pom.xml': pom(':app-server', [
+          { coordinate: 'com.acme:app-api:${project.version}' },
+          { coordinate: 'com.example:cycle-a:1.0.0' },
+        ], PARENT),
+        // Not a module: under sources.
+        'app-server/src/test/resources/pom.xml': pom('com.example:fixture:1.0.0', [{ coordinate: 'com.example:fixture-dep:1.0.0' }]),
+      });
+    }
+
+    beforeEach(() => {
+      installed('com.example:root-dep:1.0.0', 'com.example.RootDep');
+      installed('com.example:sdk:1.0.0', 'com.example.sdk.Client', [
+        { coordinate: 'com.example:base:${project.version}' },
+        { coordinate: 'com.example:test-only:1.0.0', scope: 'test' },
+        { coordinate: 'com.example:opt:1.0.0', optional: true },
+        { coordinate: 'com.example:provided-only:1.0.0', scope: 'provided' },
+      ]);
+      installed('com.example:base:1.0.0', 'com.example.base.OrderDto');
+      installed('com.example:test-only:1.0.0', 'com.example.TestOnly');
+      installed('com.example:opt:1.0.0', 'com.example.Opt');
+      installed('com.example:provided-only:1.0.0', 'com.example.ProvidedOnly');
+      installed('com.example:literal:2.0.0', 'com.example.Literal');
+      installed('com.example:by-property:1.0.0', 'com.example.ByProperty');
+      installed('com.example:test-kit:1.0.0', 'com.example.TestKit');
+      installed('com.example:cycle-a:1.0.0', 'com.example.CycleA', [{ coordinate: 'com.example:cycle-b:1.0.0' }]);
+      installed('com.example:cycle-b:1.0.0', 'com.example.CycleB', [{ coordinate: 'com.example:cycle-a:1.0.0' }]);
+      installed('com.example:fixture-dep:1.0.0', 'com.example.FixtureDep');
+      // A module of the project, installed by an earlier build.
+      installed('com.acme:app-api:1.0.0', 'com.acme.api.Own');
     });
 
-    const declared = await read('com.example.Declared', dir);
-    expect(declared._meta.project.tree).toBe('declared');
-    expect(declared._meta.resolved['com.example.Declared']).toEqual({ artifact: 'com.example:lib:1.0.0', policy: 'project-pinned' });
-    expect((await read('com.example.Unversioned', dir))._meta.unresolved).toEqual(['com.example.Unversioned']);
+    const policy = async (className: string, dir: string) => (await read(className, dir))._meta.resolved[className];
+
+    it('reads a class of a dependency of a module dependency, not at a version known to be the project\'s', async () => {
+      const dir = await multiModule('transitive');
+      const result = await read('com.example.base.OrderDto', dir);
+      expect(result._meta.project.tree).toBe('declared');
+      expect(result._meta.resolved['com.example.base.OrderDto']).toEqual({ artifact: 'com.example:base:1.0.0', policy: 'cache-wide' });
+      expect(result.classes[0].source).toContain('From com.example:base:1.0.0.');
+    });
+
+    it('pins a direct dependency with a literal version whose jar is on disk', async () => {
+      const dir = await multiModule('literal');
+      expect(await policy('com.example.Literal', dir)).toEqual({ artifact: 'com.example:literal:2.0.0', policy: 'project-pinned' });
+      expect(await policy('com.example.RootDep', dir)).toEqual({ artifact: 'com.example:root-dep:1.0.0', policy: 'project-pinned' });
+    });
+
+    it('reads a direct dependency without a literal version from a local version, unpinned', async () => {
+      const dir = await multiModule('versionless');
+      expect(await policy('com.example.sdk.Client', dir)).toEqual({ artifact: 'com.example:sdk:1.0.0', policy: 'cache-wide' });
+      expect(await policy('com.example.ByProperty', dir)).toEqual({ artifact: 'com.example:by-property:1.0.0', policy: 'cache-wide' });
+    });
+
+    it('keeps every scope of a direct dependency', async () => {
+      const dir = await multiModule('test-scope');
+      expect(await policy('com.example.TestKit', dir)).toEqual({ artifact: 'com.example:test-kit:1.0.0', policy: 'project-pinned' });
+    });
+
+    it('does not follow test, provided or optional dependencies of a dependency', async () => {
+      const dir = await multiModule('not-followed');
+      for (const className of ['com.example.TestOnly', 'com.example.Opt', 'com.example.ProvidedOnly']) {
+        expect((await read(className, dir))._meta.unresolved).toEqual([className]);
+      }
+    });
+
+    it('leaves out the modules of the project and POMs that are not modules', async () => {
+      const dir = await multiModule('own-modules');
+      expect((await read('com.acme.api.Own', dir))._meta.unresolved).toEqual(['com.acme.api.Own']);
+      expect((await read('com.example.FixtureDep', dir))._meta.unresolved).toEqual(['com.example.FixtureDep']);
+    });
+
+    it('walks a dependency cycle once', async () => {
+      const dir = await multiModule('cycle');
+      expect(await policy('com.example.CycleA', dir)).toEqual({ artifact: 'com.example:cycle-a:1.0.0', policy: 'project-pinned' });
+      expect(await policy('com.example.CycleB', dir)).toEqual({ artifact: 'com.example:cycle-b:1.0.0', policy: 'cache-wide' });
+    });
+
+    it('is not used for a resolved tree', async () => {
+      const dir = await multiModule('resolved', { resolved: [dep('com.example:literal:2.0.0')] });
+      expect(await policy('com.example.Literal', dir)).toEqual({ artifact: 'com.example:literal:2.0.0', policy: 'project-pinned' });
+      expect((await read('com.example.base.OrderDto', dir))._meta.unresolved).toEqual(['com.example.base.OrderDto']);
+    });
   });
 
   it('skips a dependency whose jar is not in the repositories', async () => {
@@ -351,7 +464,9 @@ describe('class lookup in the project dependency tree', () => {
       resolved: { coordinates: [dep('com.example:mixed:1.0.0')], rawText: '' },
     });
     expect([...classes!.keys()]).toEqual(['com.example.Top', 'com.example.sub.Second']);
-    expect(classes!.get('com.example.Top')).toEqual([{ groupId: 'com.example', artifactId: 'mixed', version: '1.0.0', mainJar: jar }]);
+    expect(classes!.get('com.example.Top')).toEqual([
+      { groupId: 'com.example', artifactId: 'mixed', version: '1.0.0', mainJar: jar, projectVersion: true, standIn: false },
+    ]);
   });
 
   describe('when the jar of the tree version is not downloaded', () => {
