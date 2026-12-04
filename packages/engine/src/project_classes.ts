@@ -475,8 +475,8 @@ async function readListings(jarPaths: string[]): Promise<Map<string, string[]>> 
         });
       }
       if (!pruned) {
-        pruned = true;
         pruneDeletedJars(db);
+        pruned = true;
       }
     } catch {
       // A cache write that fails (a locked database) costs a read next time.
