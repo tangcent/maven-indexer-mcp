@@ -232,6 +232,11 @@ the configuration:
   * `latest-used`: Prefer the version most recently imported/used by the user (based on file creation time).
 * **`DB_FILE`**: (Optional) Absolute path to the SQLite index. Defaults to `~/.maven-indexer-mcp/maven-index.sqlite`. All MCP servers and CLI commands on the machine share this file.
 * **`MAVEN_INDEXER_INDEX_LOCK_WAIT_MS`**: (Optional) Milliseconds an index pass waits for another process to finish indexing before skipping its own pass (default `15000`, `0` = skip immediately).
+* **`INDEX_CALL_GRAPH`**: (Optional) Set to `1` to index call edges, which `callers`, `callees`, `impact` and the call-graph sections of
+  `explore` read. Default is off. The edges and their three indexes are most of an index — on a mixed sample of 24 real jars, 455 MB with
+  them against 14 MB without — so they are opt-in. Turning the flag off again drops the stored edges on the next pass.
+* **`INDEX_METHODS`**: (Optional) Set to `1` to index method names for `search-methods` and the method queries of `explore`. Default is off.
+* **`INDEX_MAINTENANCE_VACUUM`**: (Optional, MCP server only) The MCP server skips the automatic post-pass `VACUUM` by default because it runs in the same process as the tool handlers and would freeze them while the file is rewritten. Set to `1` to enable it. CLI commands such as `refresh-index` always compact.
 
 Example with optional configuration:
 
@@ -265,6 +270,21 @@ startup pass is skipped retries in the background for a few minutes, so a crashe
 it with an empty index until the next hourly reindex. A lock left behind by a crashed process is
 reclaimed automatically. If you still see `database is locked`, check that no older version of
 `maven-indexer-mcp` is still running, or point the sessions at different `DB_FILE` values.
+
+### Index size and disk usage
+
+The index holds one copy per artifact of its classes, inheritance, resources and dependencies, plus method rows and call edges when those flags are on. Measured on a mixed sample of 24 real jars (87 MB of jars):
+
+| Flags | Index |
+|---|---|
+| default (no `INDEX_CALL_GRAPH`, no `INDEX_METHODS`) | 14 MB |
+| `INDEX_METHODS=1` | 77 MB |
+| `INDEX_CALL_GRAPH=1` | 455 MB |
+| both | 514 MB |
+
+The ratio depends on how much bytecode the jars carry: a repository whose jars are mostly bytecode lands near the high end of it.
+
+The file does not grow without bound. Re-indexing replaces an artifact's rows instead of appending them, and after every pass the index compacts itself when most of the file is free pages and the volume has room for the compacted copy. The MCP server skips that automatic `VACUUM` (it would block tool calls while the file is rewritten); run `maven-indexer-cli refresh-index` to compact, or set `INDEX_MAINTENANCE_VACUUM=1` for the server. When the volume does not have room, the pass logs the numbers and leaves the file alone — deleting `~/.maven-indexer-mcp/maven-index.sqlite` and letting it rebuild needs no temporary space. `maven-indexer stats` reports the file size and the free-page bytes; add `--tables` for the largest tables and indexes (it scans the whole database, so it is slow on large indexes).
 
 ## Available Tools
 

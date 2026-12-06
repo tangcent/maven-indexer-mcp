@@ -11,6 +11,17 @@ export interface ClassInfo {
     sourceFile?: string;
 }
 
+/**
+ * Whether parsing collects call edges into the index.
+ *
+ * Off by default: the edges and their three indexes take about six times the
+ * space of the artifacts themselves, and only the callers/callees/impact tools
+ * read them. Set `INDEX_CALL_GRAPH=1` to opt in.
+ */
+export function isCallGraphEnabled(): boolean {
+    return process.env.INDEX_CALL_GRAPH === '1';
+}
+
 /** Thrown when the constant pool contains an unrecognized tag. */
 export class UnknownTagError extends Error {
     public readonly tag: number;
@@ -142,7 +153,7 @@ export class ClassParser {
         const methodsCount = this.readU2();
         const methods: string[] = [];
         const callEdges: CallEdge[] = [];
-        const callGraphEnabled = process.env.INDEX_CALL_GRAPH !== '0';
+        const callGraphEnabled = isCallGraphEnabled();
         const dottedClassName = className.replace(/\//g, '.');
 
         for (let i = 0; i < methodsCount; i++) {

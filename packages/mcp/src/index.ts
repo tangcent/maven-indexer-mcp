@@ -183,6 +183,12 @@ async function runInitialIndex(): Promise<void> {
   }
 }
 
+// The server shares its event loop with the tool handlers, so the post-pass
+// VACUUM would freeze every request for the duration of the rewrite. Keep it
+// off here; `maven-indexer-cli refresh-index` still compacts. Set
+// INDEX_MAINTENANCE_VACUUM=1 to opt back in.
+indexer.setAutoVacuum(process.env.INDEX_MAINTENANCE_VACUUM === '1');
+
 // We trigger indexing but don't await it so server can start. The watcher and
 // scheduled reindex start immediately: a skipped or failed initial pass must
 // not prevent them from starting, or this server would never recover its index.
@@ -659,7 +665,7 @@ maybeRegister('search_methods',
 
 maybeRegister('callers',
   {
-    description: "List callers (methods that invoke) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (enabled by default; opt out with INDEX_CALL_GRAPH=0).",
+    description: "List callers (methods that invoke) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (opt in with INDEX_CALL_GRAPH=1).",
     inputSchema: z.object({
       target: z.string().describe("Class name (e.g. 'com.example.Foo') or Class.method (e.g. 'com.example.Foo.bar')"),
       limit: z.number().optional().describe("Maximum number of edges to return (default 50, max 500)"),
@@ -672,7 +678,7 @@ maybeRegister('callers',
 
     if (!callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No callers for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No callers for ${target}.` }],
       };
     }
 
@@ -699,7 +705,7 @@ maybeRegister('callers',
 
 maybeRegister('callees',
   {
-    description: "List callees (methods invoked by) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (enabled by default; opt out with INDEX_CALL_GRAPH=0).",
+    description: "List callees (methods invoked by) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (opt in with INDEX_CALL_GRAPH=1).",
     inputSchema: z.object({
       target: z.string().describe("Class name (e.g. 'com.example.Foo') or Class.method (e.g. 'com.example.Foo.bar')"),
       limit: z.number().optional().describe("Maximum number of edges to return (default 50, max 500)"),
@@ -712,7 +718,7 @@ maybeRegister('callees',
 
     if (!callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No callees for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No callees for ${target}.` }],
       };
     }
 
@@ -752,7 +758,7 @@ maybeRegister('impact',
 
     if (!result.callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No impact for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No impact for ${target}.` }],
       };
     }
 
@@ -810,20 +816,32 @@ maybeRegister('info',
 
 maybeRegister('stats',
   {
-    description: "Return aggregate statistics about the local Maven/Gradle index: total artifact count, indexed class count, indexed resource count, the SQLite DB file path and size in bytes, and the last-indexed timestamp (ISO string). Useful for sanity-checking index health and freshness.",
-    inputSchema: z.object({}),
+    description: "Return aggregate statistics about the local Maven/Gradle index: total artifact count, indexed class count, indexed resource count, the SQLite DB file path and size in bytes, and the last-indexed timestamp (ISO string). Useful for sanity-checking index health and freshness. Set includeTables to also report the largest tables and indexes (this scans the whole database, so it is slow on large indexes).",
+    inputSchema: z.object({
+      includeTables: z.boolean().optional().describe('Include the largest tables and indexes. Scans the whole database; slow on large indexes.'),
+    }),
   },
-  async () => {
-      const stats: IndexStats = indexer.getStats();
+  async ({ includeTables }) => {
+      const stats: IndexStats = indexer.getStats({ includeTableSizes: Boolean(includeTables) });
       const lines = [
           '### Index Statistics',
           `- DB Path: ${stats.dbPath}`,
           `- DB Size: ${stats.dbSizeBytes} bytes`,
+          `- Free Pages: ${stats.freePageBytes} bytes (reclaimed by VACUUM only)`,
           `- Last Indexed At: ${stats.lastIndexedAt ?? 'never'}`,
           `- Artifact Count: ${stats.artifactCount}`,
           `- Class Count: ${stats.classCount}`,
           `- Resource Count: ${stats.resourceCount}`,
       ];
+      if (stats.largestTables.length > 0) {
+          lines.push('- Largest Tables:');
+          for (const table of stats.largestTables) {
+              lines.push(`  - ${table.name}: ${table.bytes} bytes`);
+          }
+      }
+      if (stats.largestTables.some(table => table.name.startsWith('idx_call_edges') || table.name === 'call_edges')) {
+          lines.push('- Call edges dominate the index; set INDEX_CALL_GRAPH=0 (it is the default) and refresh to drop them.');
+      }
       if (stats.skippedByExcludes && stats.skippedByExcludes > 0) {
           lines.push(`- Skipped By Excludes: ${stats.skippedByExcludes}`);
       }

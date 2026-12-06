@@ -65,6 +65,8 @@ describe('Incremental indexing (T6B.6)', () => {
             GRADLE_REPO_PATH: process.env.GRADLE_REPO_PATH,
             MAVEN_INDEXER_CFR_PATH: process.env.MAVEN_INDEXER_CFR_PATH,
             MAVEN_INDEXER_FULL_SCAN_INTERVAL_HOURS: process.env.MAVEN_INDEXER_FULL_SCAN_INTERVAL_HOURS,
+            INDEX_METHODS: process.env.INDEX_METHODS,
+            INDEX_CALL_GRAPH: process.env.INDEX_CALL_GRAPH,
         };
         process.env.DB_FILE = dbFile;
         process.env.MAVEN_REPO_PATH = repoDir;
@@ -157,6 +159,38 @@ describe('Incremental indexing (T6B.6)', () => {
         expect(spy.mock.calls.length).toBe(2);
 
         spy.mockRestore();
+    });
+
+    it('re-indexes without duplicating the rows it already stored (#36)', async () => {
+        buildArtifact(repoDir, 'com.test', 'lib-a', '1.0.0', 'com.test.LibA');
+        process.env.INDEX_METHODS = '1';
+        // The call graph is off by default; turn it on so this also covers call_edges.
+        process.env.INDEX_CALL_GRAPH = '1';
+        // A 0h interval makes every pass a full scan, which re-indexes the artifact.
+        process.env.MAVEN_INDEXER_FULL_SCAN_INTERVAL_HOURS = '0';
+
+        const indexer = Indexer.getInstance();
+        await indexer.index();
+
+        const db = DB.getInstance().getDb();
+        const counts = () => Object.fromEntries(
+            ['classes_fts', 'inheritance', 'resources', 'resource_classes', 'methods', 'call_edges']
+                .map(table => [
+                    table,
+                    (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c,
+                ]),
+        );
+
+        const first = counts();
+        // The re-index must exercise every child table, or the assertion is vacuous.
+        expect(first.classes_fts).toBeGreaterThan(0);
+        expect(first.inheritance).toBeGreaterThan(0);
+        expect(first.call_edges).toBeGreaterThan(0);
+        expect(first.methods).toBeGreaterThan(0);
+
+        const second = await indexer.index();
+        expect(second.updated).toBe(1);
+        expect(counts()).toEqual(first);
     });
 
     it('prunes artifacts whose main JAR has been deleted', async () => {
