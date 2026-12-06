@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
     index: vi.fn().mockResolvedValue(undefined),
     startSchedule: vi.fn(),
     startWatch: vi.fn().mockResolvedValue(undefined),
+    setAutoVacuum: vi.fn(),
     searchClass: vi.fn(),
     search: vi.fn(),
     explainMissingVersion: vi.fn().mockResolvedValue(undefined),

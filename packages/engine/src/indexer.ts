@@ -179,6 +179,12 @@ export class Indexer {
     private skippedByExcludes: number = 0;
     /** Held for the whole pass (refresh() shares it with its nested index()). */
     private indexLock: IndexLock | null = null;
+    /**
+     * When false a pass skips the (synchronous) VACUUM. The MCP server turns it
+     * off because the compaction would freeze its tool handlers for the whole
+     * rewrite; short-lived CLI commands keep it on.
+     */
+    private autoVacuum: boolean = true;
 
     private constructor() {
     }
@@ -188,6 +194,11 @@ export class Indexer {
             Indexer.instance = new Indexer();
         }
         return Indexer.instance;
+    }
+
+    /** Enables or disables the automatic compaction performed after a pass. */
+    public setAutoVacuum(enabled: boolean): void {
+        this.autoVacuum = enabled;
     }
 
     /** Returns the active table name (with `_new` suffix when in shadow mode). */
@@ -498,14 +509,18 @@ export class Indexer {
                 db.exec('CREATE INDEX IF NOT EXISTS idx_call_edges_caller ON call_edges(caller_class, caller_method)');
                 db.exec('CREATE INDEX IF NOT EXISTS idx_call_edges_callee ON call_edges(callee_class, callee_method)');
                 db.exec('CREATE INDEX IF NOT EXISTS idx_call_edges_artifact ON call_edges(artifact_id)');
-                db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed_at', ?)").run(new Date().toISOString());
+                const now = new Date().toISOString();
+                db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed_at', ?)").run(now);
+                // A rebuild just re-read every artifact; reset the full-scan clock
+                // so the next scheduled pass does not redo it immediately.
+                db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_scan', ?)").run(now);
                 db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_skipped_by_excludes', ?)").run(String(this.skippedByExcludes));
             });
             console.error("Shadow-table swap complete.");
             // The swap just dropped the previous tables: what their pages
             // occupied is on the freelist until VACUUM returns it. Left alone,
             // the file stays at twice the live size forever.
-            maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: true });
+            maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: true, vacuum: this.autoVacuum });
             return result;
         } catch (e) {
             // 3. Cleanup shadow tables; old index untouched
@@ -815,14 +830,21 @@ export class Indexer {
             if (!this.shadowMode) {
                 const now = new Date().toISOString();
                 db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed_at', ?)").run(now);
-                db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_scan', ?)").run(now);
+                // Only a pass that actually re-read every artifact resets the
+                // full-scan clock. Updating it on incremental passes would keep
+                // needsFullScan false forever while the hourly schedule runs, so
+                // the periodic full scan (and the FTS optimize it triggers)
+                // would never happen.
+                if (fullScan) {
+                    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_scan', ?)").run(now);
+                }
                 db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_skipped_by_excludes', ?)").run(String(this.skippedByExcludes));
 
                 // Reclaim what the pass left on the freelist, and drop call edges
                 // when the call graph is off. Runs last: the counts above are
                 // already recorded, and housekeeping must never fail a pass.
                 // refresh() runs it after its own table swap instead.
-                maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: fullScan });
+                maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: fullScan, vacuum: this.autoVacuum });
             }
 
             console.error(`Indexing complete.`);
@@ -1043,18 +1065,21 @@ export class Indexer {
         try {
             await fs.access(jarPath);
         } catch {
-            // If jar missing, mark as indexed so we don't retry endlessly?
-            // Or maybe it's a pom-only artifact.
-            db.prepare('UPDATE artifacts SET is_indexed = 1 WHERE id = ?').run(artifact.id);
+            // Leave is_indexed=0: the pass cleared this artifact's rows before
+            // reading, so marking success would drop it from the index until its
+            // directory mtime changed. A JAR that is really gone is pruned by
+            // the next pass (or this one, before indexing starts).
             return;
         }
 
         await new Promise<void>((resolve) => {
             yauzl.open(jarPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
                 if (err || !zipfile) {
-                    // Mark as indexed so a corrupt/unreadable JAR is not retried every scan.
-                    db.prepare('UPDATE artifacts SET is_indexed = 1 WHERE id = ?').run(artifact.id);
-                    console.error(`⚠️ Marking artifact ${artifact.groupId}:${artifact.artifactId}:${artifact.version} as indexed (corrupt/unreadable JAR: ${err ? err.message : 'no zipfile'})`);
+                    // Do not mark it indexed: the pass cleared its rows before this
+                    // read, so treating the failure as success would silently drop
+                    // the artifact from the index. Leaving it pending makes the
+                    // next pass retry after a transient read failure.
+                    console.error(`⚠️ Could not read ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (corrupt/unreadable JAR: ${err ? err.message : 'no zipfile'}); leaving it for the next pass.`);
                     resolve();
                     return;
                 }
@@ -1288,9 +1313,8 @@ export class Indexer {
                 });
 
                 zipfile.on('error', (err) => {
-                    // Mark as indexed so a corrupt JAR is not retried every scan.
-                    db.prepare('UPDATE artifacts SET is_indexed = 1 WHERE id = ?').run(artifact.id);
-                    console.error(`⚠️ Marking artifact ${artifact.groupId}:${artifact.artifactId}:${artifact.version} as indexed (zip error: ${err instanceof Error ? err.message : String(err)})`);
+                    // Keep it pending for the same reason as the open failure above.
+                    console.error(`⚠️ Zip error for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${err instanceof Error ? err.message : String(err)}); leaving it for the next pass.`);
                     resolve();
                 });
                 zipfile.readEntry();
@@ -2113,7 +2137,7 @@ export class Indexer {
   /**
    * Returns aggregate statistics about the index.
    */
-  public getStats(): IndexStats {
+  public getStats(opts: { includeTableSizes?: boolean } = {}): IndexStats {
       const db = DB.getInstance();
       const meta = db.prepare("SELECT value FROM meta WHERE key='last_indexed_at'").get() as { value: string } | undefined;
       const skipMeta = db.prepare("SELECT value FROM meta WHERE key='last_skipped_by_excludes'").get() as { value: string } | undefined;
@@ -2134,9 +2158,14 @@ export class Indexer {
       let largestTables: { name: string; bytes: number }[] = [];
       try {
           freePageBytes = readDbSpace(db).freeBytes;
-          largestTables = db.prepare(
-              'SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 5'
-          ).all() as { name: string; bytes: number }[];
+          if (opts.includeTableSizes) {
+              // dbstat walks every page, so its cost grows with the file: tens
+              // of seconds on a multi-GB index, and it blocks this connection.
+              // Only run it when the caller asks (stats --tables).
+              largestTables = db.prepare(
+                  'SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 5'
+              ).all() as { name: string; bytes: number }[];
+          }
       } catch (e) {
           // dbstat is optional in a SQLite build; the rest of the stats still stand.
       }
@@ -2313,7 +2342,7 @@ export interface IndexStats {
     dbSizeBytes: number;
     /** Bytes on the freelist: deleted rows still occupying the file until VACUUM. */
     freePageBytes: number;
-    /** Largest tables and indexes, largest first (empty when dbstat is unavailable). */
+    /** Largest tables and indexes, largest first (empty unless requested, or when dbstat is unavailable). */
     largestTables: { name: string; bytes: number }[];
     skippedByExcludes: number;
 }

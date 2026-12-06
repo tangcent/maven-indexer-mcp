@@ -187,9 +187,10 @@ program
 program
   .command('stats')
   .description('Show aggregate statistics about the index (artifact count, class count, db size, etc.)')
-  .action(async () => {
+  .option('--tables', 'Also report the largest tables and indexes (scans the whole DB; slow on large indexes)')
+  .action(async (cmdOpts: { tables?: boolean }) => {
     const globalOpts = getGlobalOpts();
-    await stats.run(globalOpts);
+    await stats.run({ ...globalOpts, tables: cmdOpts.tables });
   });
 
 program

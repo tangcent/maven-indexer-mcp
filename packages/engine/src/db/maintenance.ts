@@ -138,6 +138,11 @@ export interface MaintenanceOptions {
     purgeCallEdges: boolean;
     /** True when the pass rewrote every class row, as a full scan does. */
     optimizeFts: boolean;
+    /**
+     * False skips the VACUUM. It is synchronous, so a caller that serves
+     * requests (the MCP server) turns it off to avoid freezing its handlers.
+     */
+    vacuum?: boolean;
 }
 
 /**
@@ -166,7 +171,9 @@ export function maintainIndex(db: DB, dbPath: string, opts: MaintenanceOptions):
         if (opts.optimizeFts) {
             optimizeClassIndex(db);
         }
-        vacuumIfWorthwhile(db, dbPath);
+        if (opts.vacuum !== false) {
+            vacuumIfWorthwhile(db, dbPath);
+        }
     } catch (e) {
         console.error('Index maintenance failed', e);
     }

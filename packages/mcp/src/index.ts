@@ -183,6 +183,12 @@ async function runInitialIndex(): Promise<void> {
   }
 }
 
+// The server shares its event loop with the tool handlers, so the post-pass
+// VACUUM would freeze every request for the duration of the rewrite. Keep it
+// off here; `maven-indexer-cli refresh-index` still compacts. Set
+// INDEX_MAINTENANCE_VACUUM=1 to opt back in.
+indexer.setAutoVacuum(process.env.INDEX_MAINTENANCE_VACUUM === '1');
+
 // We trigger indexing but don't await it so server can start. The watcher and
 // scheduled reindex start immediately: a skipped or failed initial pass must
 // not prevent them from starting, or this server would never recover its index.
@@ -810,11 +816,13 @@ maybeRegister('info',
 
 maybeRegister('stats',
   {
-    description: "Return aggregate statistics about the local Maven/Gradle index: total artifact count, indexed class count, indexed resource count, the SQLite DB file path and size in bytes, and the last-indexed timestamp (ISO string). Useful for sanity-checking index health and freshness.",
-    inputSchema: z.object({}),
+    description: "Return aggregate statistics about the local Maven/Gradle index: total artifact count, indexed class count, indexed resource count, the SQLite DB file path and size in bytes, and the last-indexed timestamp (ISO string). Useful for sanity-checking index health and freshness. Set includeTables to also report the largest tables and indexes (this scans the whole database, so it is slow on large indexes).",
+    inputSchema: z.object({
+      includeTables: z.boolean().optional().describe('Include the largest tables and indexes. Scans the whole database; slow on large indexes.'),
+    }),
   },
-  async () => {
-      const stats: IndexStats = indexer.getStats();
+  async ({ includeTables }) => {
+      const stats: IndexStats = indexer.getStats({ includeTableSizes: Boolean(includeTables) });
       const lines = [
           '### Index Statistics',
           `- DB Path: ${stats.dbPath}`,

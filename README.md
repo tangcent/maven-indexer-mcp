@@ -236,6 +236,7 @@ the configuration:
   `explore` read. Default is off. The edges and their three indexes are most of an index — on a mixed sample of 24 real jars, 455 MB with
   them against 14 MB without — so they are opt-in. Turning the flag off again drops the stored edges on the next pass.
 * **`INDEX_METHODS`**: (Optional) Set to `1` to index method names for `search-methods` and the method queries of `explore`. Default is off.
+* **`INDEX_MAINTENANCE_VACUUM`**: (Optional, MCP server only) The MCP server skips the automatic post-pass `VACUUM` by default because it runs in the same process as the tool handlers and would freeze them while the file is rewritten. Set to `1` to enable it. CLI commands such as `refresh-index` always compact.
 
 Example with optional configuration:
 
@@ -283,7 +284,7 @@ The index holds one copy per artifact of its classes, inheritance, resources and
 
 The ratio depends on how much bytecode the jars carry: a repository whose jars are mostly bytecode lands near the high end of it.
 
-The file does not grow without bound. Re-indexing replaces an artifact's rows instead of appending them, and after every pass the index compacts itself when most of the file is free pages and the volume has room for the compacted copy. When the volume does not have room, the pass logs the numbers and leaves the file alone — deleting `~/.maven-indexer-mcp/maven-index.sqlite` and letting it rebuild needs no temporary space. `maven-indexer stats` reports the file size, the free-page bytes and the largest tables.
+The file does not grow without bound. Re-indexing replaces an artifact's rows instead of appending them, and after every pass the index compacts itself when most of the file is free pages and the volume has room for the compacted copy. The MCP server skips that automatic `VACUUM` (it would block tool calls while the file is rewritten); run `maven-indexer-cli refresh-index` to compact, or set `INDEX_MAINTENANCE_VACUUM=1` for the server. When the volume does not have room, the pass logs the numbers and leaves the file alone — deleting `~/.maven-indexer-mcp/maven-index.sqlite` and letting it rebuild needs no temporary space. `maven-indexer stats` reports the file size and the free-page bytes; add `--tables` for the largest tables and indexes (it scans the whole database, so it is slow on large indexes).
 
 ## Available Tools
 
