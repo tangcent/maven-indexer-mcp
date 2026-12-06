@@ -1,6 +1,6 @@
 {
   "name": "maven-indexer-cli",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "CLI tool for querying the local Maven/Gradle artifact index",
   "type": "module",
   "main": "dist/cli.js",
