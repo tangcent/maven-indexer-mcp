@@ -659,7 +659,7 @@ maybeRegister('search_methods',
 
 maybeRegister('callers',
   {
-    description: "List callers (methods that invoke) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (enabled by default; opt out with INDEX_CALL_GRAPH=0).",
+    description: "List callers (methods that invoke) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (opt in with INDEX_CALL_GRAPH=1).",
     inputSchema: z.object({
       target: z.string().describe("Class name (e.g. 'com.example.Foo') or Class.method (e.g. 'com.example.Foo.bar')"),
       limit: z.number().optional().describe("Maximum number of edges to return (default 50, max 500)"),
@@ -672,7 +672,7 @@ maybeRegister('callers',
 
     if (!callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No callers for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No callers for ${target}.` }],
       };
     }
 
@@ -699,7 +699,7 @@ maybeRegister('callers',
 
 maybeRegister('callees',
   {
-    description: "List callees (methods invoked by) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (enabled by default; opt out with INDEX_CALL_GRAPH=0).",
+    description: "List callees (methods invoked by) a class or method from the call-graph index. Target format: 'className' (all methods) or 'className.methodName' (specific method). Requires call-graph indexing (opt in with INDEX_CALL_GRAPH=1).",
     inputSchema: z.object({
       target: z.string().describe("Class name (e.g. 'com.example.Foo') or Class.method (e.g. 'com.example.Foo.bar')"),
       limit: z.number().optional().describe("Maximum number of edges to return (default 50, max 500)"),
@@ -712,7 +712,7 @@ maybeRegister('callees',
 
     if (!callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No callees for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No callees for ${target}.` }],
       };
     }
 
@@ -752,7 +752,7 @@ maybeRegister('impact',
 
     if (!result.callGraphAvailable) {
       return {
-        content: [{ type: "text", text: `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). No impact for ${target}.` }],
+        content: [{ type: "text", text: `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). No impact for ${target}.` }],
       };
     }
 
@@ -819,11 +819,21 @@ maybeRegister('stats',
           '### Index Statistics',
           `- DB Path: ${stats.dbPath}`,
           `- DB Size: ${stats.dbSizeBytes} bytes`,
+          `- Free Pages: ${stats.freePageBytes} bytes (reclaimed by VACUUM only)`,
           `- Last Indexed At: ${stats.lastIndexedAt ?? 'never'}`,
           `- Artifact Count: ${stats.artifactCount}`,
           `- Class Count: ${stats.classCount}`,
           `- Resource Count: ${stats.resourceCount}`,
       ];
+      if (stats.largestTables.length > 0) {
+          lines.push('- Largest Tables:');
+          for (const table of stats.largestTables) {
+              lines.push(`  - ${table.name}: ${table.bytes} bytes`);
+          }
+      }
+      if (stats.largestTables.some(table => table.name.startsWith('idx_call_edges') || table.name === 'call_edges')) {
+          lines.push('- Call edges dominate the index; set INDEX_CALL_GRAPH=0 (it is the default) and refresh to drop them.');
+      }
       if (stats.skippedByExcludes && stats.skippedByExcludes > 0) {
           lines.push(`- Skipped By Excludes: ${stats.skippedByExcludes}`);
       }

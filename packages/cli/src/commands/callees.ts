@@ -13,7 +13,7 @@ export async function run(target: string, opts: { limit?: number } & GlobalOpts)
   const callGraphAvailable = indexer.isCallGraphAvailable();
 
   if (!callGraphAvailable) {
-    process.stderr.write('Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed). Results will be empty.\n');
+    process.stderr.write('Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed). Results will be empty.\n');
   } else if (edges.length === 0) {
     const label = methodName ? `${className}.${methodName}` : className;
     process.stderr.write(`No callees found for ${label}.\n`);

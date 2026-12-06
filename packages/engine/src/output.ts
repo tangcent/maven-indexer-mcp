@@ -190,11 +190,21 @@ export function print(command: CommandResult['command'], result: unknown, opts: 
       const lines = [
         `DB Path: ${stats.dbPath}`,
         `DB Size: ${stats.dbSizeBytes} bytes`,
+        `Free Pages: ${stats.freePageBytes} bytes (reclaimed by VACUUM only)`,
         `Last Indexed At: ${stats.lastIndexedAt ?? 'never'}`,
         `Artifact Count: ${stats.artifactCount}`,
         `Class Count: ${stats.classCount}`,
         `Resource Count: ${stats.resourceCount}`,
       ];
+      if (stats.largestTables.length > 0) {
+        lines.push('Largest Tables:');
+        for (const table of stats.largestTables) {
+          lines.push(`  ${table.name}: ${table.bytes} bytes`);
+        }
+      }
+      if (stats.largestTables.some(table => table.name.startsWith('idx_call_edges') || table.name === 'call_edges')) {
+        lines.push('Call edges dominate the index; set INDEX_CALL_GRAPH=0 and refresh to drop them.');
+      }
       if (stats.skippedByExcludes && stats.skippedByExcludes > 0) {
         lines.push(`Skipped By Excludes: ${stats.skippedByExcludes}`);
       }
@@ -259,7 +269,7 @@ export function print(command: CommandResult['command'], result: unknown, opts: 
         ? `${payload.target.className}.${payload.target.methodName}`
         : payload.target.className;
       if (!payload.callGraphAvailable) {
-        text = `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed).\nNo ${command} for ${targetLabel}.`;
+        text = `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed).\nNo ${command} for ${targetLabel}.`;
         break;
       }
       if (payload.edges.length === 0) {
@@ -295,7 +305,7 @@ export function print(command: CommandResult['command'], result: unknown, opts: 
         ? `${payload.target.className}.${payload.target.methodName}`
         : payload.target.className;
       if (!payload.callGraphAvailable) {
-        text = `Call-graph index is empty (INDEX_CALL_GRAPH=0 or no artifacts indexed).\nNo impact for ${targetLabel}.`;
+        text = `Call-graph index is empty (call graph indexing is off: set INDEX_CALL_GRAPH=1, or no artifacts are indexed).\nNo impact for ${targetLabel}.`;
         break;
       }
       if (payload.nodes.length === 0) {
