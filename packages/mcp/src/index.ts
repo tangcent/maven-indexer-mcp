@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import fsSync, { readFileSync } from 'node:fs';
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -255,59 +255,80 @@ maybeRegister('get_class',
     }),
   },
   async ({ className, classNames, coordinate, type }) => {
-      const resolveOne = async (clsName: string, coord?: string): Promise<{ text: string; isError?: boolean }> => {
-
-          let targetArtifact: Artifact | undefined;
+      const locateArtifact = async (clsName: string, coord?: string): Promise<{ artifact: Artifact; resolvedClassName: string } | { error: string }> => {
           let resolvedClassName = clsName;
 
           if (coord) {
               const parts = coord.split(':');
-              if (parts.length === 3) {
-                 targetArtifact = indexer.getArtifactByCoordinate(parts[0], parts[1], parts[2]);
-              } else {
-                 return { text: "Invalid coordinate format. Expected groupId:artifactId:version", isError: true };
+              if (parts.length !== 3) {
+                  return { error: "Invalid coordinate format. Expected groupId:artifactId:version" };
               }
-              if (!targetArtifact) {
-                  return { text: `Artifact ${coord} not found in index.`, isError: true };
+              const found = indexer.getArtifactByCoordinate(parts[0], parts[1], parts[2]);
+              if (!found) {
+                  return { error: `Artifact ${coord} not found in index.` };
               }
-          } else {
-              // Auto-resolve artifact if coordinate is missing
-              const exactMatch = indexer.findClass(clsName);
-
-              if (!exactMatch) {
-                   // Try inner class resolution: com.pkg.Outer.Inner -> find com.pkg.Outer
-                   // Java inner classes use $ in bytecode but . in user-facing names
-                   const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
-
-                   if (!innerClassMatch) {
-                       const matches = indexer.searchClass(clsName);
-                       if (matches.length > 0) {
-                           const suggestions = matches.map(m => `- ${m.className}`).join("\n");
-                           return { text: `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}`, isError: true };
-                       }
-                       return { text: `Class '${clsName}' not found in the index. Try 'search_classes' with a keyword if you are unsure of the full name.`, isError: true };
-                   }
-                   // Found the outer class, use $ notation for inner class
-                   resolvedClassName = innerClassMatch.resolvedName;
-                   // Use the outer class's artifact but decompile the inner class
-                   const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
-                   if (!bestArt) {
-                       return { text: `Class '${clsName}' found but no artifacts are associated with it.`, isError: true };
-                   }
-                   targetArtifact = bestArt;
-              } else {
-                  // We have an exact match, choose the best artifact
-                  const bestArtifact = await ArtifactResolver.resolveBestArtifact(exactMatch.artifacts);
-
-                  if (!bestArtifact) {
-                      return { text: `Class '${clsName}' found but no artifacts are associated with it (database inconsistency).`, isError: true };
-                  }
-
-                  targetArtifact = bestArtifact;
-              }
+              return { artifact: found, resolvedClassName };
           }
 
-          const artifact = targetArtifact;
+          const exactMatch = indexer.findClass(clsName);
+          if (!exactMatch) {
+              const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
+              if (!innerClassMatch) {
+                  const matches = indexer.searchClass(clsName);
+                  if (matches.length > 0) {
+                      const suggestions = matches.map(m => `- ${m.className}`).join("\n");
+                      return { error: `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}` };
+                  }
+                  return { error: `Class '${clsName}' not found in the index. Try 'search_classes' with a keyword if you are unsure of the full name.` };
+              }
+              resolvedClassName = innerClassMatch.resolvedName;
+              const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
+              if (!bestArt) {
+                  return { error: `Class '${clsName}' found but no artifacts are associated with it.` };
+              }
+              return { artifact: bestArt, resolvedClassName };
+          }
+
+          const bestArtifact = await ArtifactResolver.resolveBestArtifact(exactMatch.artifacts);
+          if (!bestArtifact) {
+              return { error: `Class '${clsName}' found but no artifacts are associated with it (database inconsistency).` };
+          }
+          return { artifact: bestArtifact, resolvedClassName };
+      };
+
+      const resolveOne = async (clsName: string, coord?: string): Promise<{ text: string; isError?: boolean }> => {
+          const located = await locateArtifact(clsName, coord);
+          if ('error' in located) {
+              return { text: located.error, isError: true };
+          }
+
+          let { artifact, resolvedClassName } = located;
+
+          const initialMainJarPath = resolveMainJar(artifact);
+          if (!fsSync.existsSync(initialMainJarPath)) {
+              if (coord) {
+                  return { text: `JAR not found on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}). The index is stale — run 'maven-indexer-cli refresh-index'.`, isError: true };
+              }
+
+              console.error(`Stale index: JAR missing on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}). Re-indexing group '${artifact.groupId}'...`);
+              const indexResult = await indexer.index({ groupIdPrefix: artifact.groupId, quickScan: true });
+              if (indexResult.skipped) {
+                  return { text: `JAR not found on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}), and another maven-indexer process is currently indexing. Retry in a moment.`, isError: true };
+              }
+
+              const retried = await locateArtifact(clsName, coord);
+              if ('error' in retried) {
+                  return { text: `JAR for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} no longer exists on disk and could not be re-located after re-indexing:\n${retried.error}`, isError: true };
+              }
+
+              const retriedMainJarPath = resolveMainJar(retried.artifact);
+              if (!fsSync.existsSync(retriedMainJarPath)) {
+                  return { text: `JAR not found on disk for ${retried.artifact.groupId}:${retried.artifact.artifactId}:${retried.artifact.version} (${retriedMainJarPath}). The index is stale — run 'maven-indexer-cli refresh-index'.`, isError: true };
+              }
+
+              artifact = retried.artifact;
+              resolvedClassName = retried.resolvedClassName;
+          }
 
           let detail: Awaited<ReturnType<typeof SourceParser.getClassDetail>> = null;
           let usedDecompilation = false;

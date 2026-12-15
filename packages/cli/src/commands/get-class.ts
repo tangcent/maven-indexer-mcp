@@ -111,10 +111,17 @@ async function resolveOne(
   // instead of letting CFR fail later with a misleading "class not found".
   const initialMainJarPath = resolveMainJar(artifact);
   if (!fsSync.existsSync(initialMainJarPath)) {
+    if (coord) {
+      return `JAR not found on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}). The index is stale — run 'maven-indexer-cli refresh-index'.`;
+    }
+
     process.stderr.write(
       `Stale index: JAR missing on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}). Re-indexing group '${artifact.groupId}'...\n`
     );
-    await indexer.index({ groupIdPrefix: artifact.groupId, quickScan: true });
+    const indexResult = await indexer.index({ groupIdPrefix: artifact.groupId, quickScan: true });
+    if (indexResult.skipped) {
+      return `JAR not found on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}), and another maven-indexer process is currently indexing. Retry in a moment.`;
+    }
 
     const retried = await locateArtifact(indexer, clsName, coord);
     if ('error' in retried) {

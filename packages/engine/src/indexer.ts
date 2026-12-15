@@ -616,19 +616,37 @@ export class Indexer {
             }
 
             // 1. Scan for artifacts
+            // When groupIdPrefix is set, narrow the filesystem walk to that group
+            // (intersected with INCLUDED_PACKAGES) so targeted passes don't walk
+            // the whole repository.
             console.error("Scanning repository structure...");
             let artifacts: Artifact[] = [];
+            let scanPatterns = config.normalizedIncludedPackages;
+            let skipScan = false;
+            if (opts.groupIdPrefix) {
+                const prefix = opts.groupIdPrefix;
+                if (config.normalizedIncludedPackages.length === 0 || this.isGroupIncluded(prefix, config.normalizedIncludedPackages)) {
+                    scanPatterns = [prefix];
+                } else {
+                    const narrowed = config.normalizedIncludedPackages.filter(p => p.startsWith(prefix + '.'));
+                    if (narrowed.length > 0) {
+                        scanPatterns = narrowed;
+                    } else {
+                        skipScan = true;
+                    }
+                }
+            }
 
-            if (repoPath && fsSync.existsSync(repoPath)) {
+            if (!skipScan && repoPath && fsSync.existsSync(repoPath)) {
                 console.error(`Scanning Maven repo: ${repoPath}`);
-                const mavenArtifacts = await this.scanRepository(repoPath, config.normalizedIncludedPackages);
+                const mavenArtifacts = await this.scanRepository(repoPath, scanPatterns);
                 console.error(`Found ${mavenArtifacts.length} Maven artifacts.`);
                 artifacts = artifacts.concat(mavenArtifacts);
             }
 
-            if (gradleRepoPath && fsSync.existsSync(gradleRepoPath)) {
+            if (!skipScan && gradleRepoPath && fsSync.existsSync(gradleRepoPath)) {
                 console.error(`Scanning Gradle repo: ${gradleRepoPath}`);
-                const gradleArtifacts = await this.scanGradleRepository(gradleRepoPath, config.normalizedIncludedPackages);
+                const gradleArtifacts = await this.scanGradleRepository(gradleRepoPath, scanPatterns);
                 console.error(`Found ${gradleArtifacts.length} Gradle artifacts.`);
                 artifacts = artifacts.concat(gradleArtifacts);
             }
@@ -694,7 +712,7 @@ export class Indexer {
                 count: number
             };
 
-            if (inheritanceCount.count === 0 && indexedArtifactsCount.count > 0) {
+            if (!opts.groupIdPrefix && inheritanceCount.count === 0 && indexedArtifactsCount.count > 0) {
                 console.error("Detected missing inheritance data. Forcing re-index of classes...");
                 db.transaction(() => {
                     db.prepare('UPDATE artifacts SET is_indexed = 0').run();
@@ -707,11 +725,15 @@ export class Indexer {
             // In shadow mode, refresh() has already reset is_indexed=0 for all
             // artifacts and we're rebuilding into _new tables, so mtime-based
             // skipping and pruning don't apply.
+            const groupPrefix = opts.groupIdPrefix;
+            const groupPrefixLike = groupPrefix ? `${escapeLike(groupPrefix)}.%` : undefined;
+
             if (!this.shadowMode) {
                 // Determine if a full scan is needed based on last_full_scan timestamp.
+                // Targeted group scans never escalate to a full-repository re-index.
                 const fullScanIntervalHours = parseInt(process.env.MAVEN_INDEXER_FULL_SCAN_INTERVAL_HOURS || '24', 10);
                 const lastFullScanRow = db.prepare("SELECT value FROM meta WHERE key = 'last_full_scan'").get() as { value: string } | undefined;
-                const needsFullScan = !lastFullScanRow || (Date.now() - new Date(lastFullScanRow.value).getTime()) > fullScanIntervalHours * 3600 * 1000;
+                const needsFullScan = !groupPrefix && (!lastFullScanRow || (Date.now() - new Date(lastFullScanRow.value).getTime()) > fullScanIntervalHours * 3600 * 1000);
 
                 fullScan = needsFullScan;
                 if (needsFullScan) {
@@ -723,7 +745,9 @@ export class Indexer {
                 } else {
                     // Incremental: stat each artifact dir, compare mtime, mark changed for re-index.
                     console.error("Performing incremental scan (mtime-based)...");
-                    const allArtifacts = db.prepare('SELECT id, abspath, layout, is_indexed FROM artifacts').all() as { id: number; abspath: string; layout: string | null; is_indexed: number }[];
+                    const allArtifacts = groupPrefix
+                        ? db.prepare("SELECT id, abspath, layout, is_indexed FROM artifacts WHERE group_id = ? OR group_id LIKE ? ESCAPE '\\'").all(groupPrefix, groupPrefixLike) as { id: number; abspath: string; layout: string | null; is_indexed: number }[]
+                        : db.prepare('SELECT id, abspath, layout, is_indexed FROM artifacts').all() as { id: number; abspath: string; layout: string | null; is_indexed: number }[];
                     const getMtimeStmt = db.prepare('SELECT mtime FROM artifact_dir_mtimes WHERE artifact_id = ?');
                     const setMtimeStmt = db.prepare('INSERT OR REPLACE INTO artifact_dir_mtimes (artifact_id, dir_path, mtime) VALUES (?, ?, ?)');
                     const markForIndexStmt = db.prepare('UPDATE artifacts SET is_indexed = 0 WHERE id = ?');
@@ -749,7 +773,9 @@ export class Indexer {
                 }
 
                 // Prune artifacts whose main JAR no longer exists on disk.
-                const allArtifactsForPrune = db.prepare('SELECT id, artifact_id, version, abspath, layout FROM artifacts').all() as { id: number; artifact_id: string; version: string; abspath: string; layout: string | null }[];
+                const allArtifactsForPrune = groupPrefix
+                    ? db.prepare("SELECT id, artifact_id, version, abspath, layout FROM artifacts WHERE group_id = ? OR group_id LIKE ? ESCAPE '\\'").all(groupPrefix, groupPrefixLike) as { id: number; artifact_id: string; version: string; abspath: string; layout: string | null }[]
+                    : db.prepare('SELECT id, artifact_id, version, abspath, layout FROM artifacts').all() as { id: number; artifact_id: string; version: string; abspath: string; layout: string | null }[];
                 const artifactsToDelete: number[] = [];
                 for (const art of allArtifactsForPrune) {
                     const artifactLike = { abspath: art.abspath, artifactId: art.artifact_id, version: art.version, layout: art.layout as Layout | null };
@@ -766,11 +792,17 @@ export class Indexer {
             }
 
             // 3. Find artifacts that need indexing (is_indexed = 0)
-            const artifactsToIndex = db.prepare(`
-                SELECT id, group_id as groupId, artifact_id as artifactId, version, abspath, has_source as hasSource, layout
-                FROM artifacts
-                WHERE is_indexed = 0
-            `).all() as Artifact[];
+            const artifactsToIndex = groupPrefix
+                ? db.prepare(`
+                    SELECT id, group_id as groupId, artifact_id as artifactId, version, abspath, has_source as hasSource, layout
+                    FROM artifacts
+                    WHERE is_indexed = 0 AND (group_id = ? OR group_id LIKE ? ESCAPE '\\')
+                `).all(groupPrefix, groupPrefixLike) as Artifact[]
+                : db.prepare(`
+                    SELECT id, group_id as groupId, artifact_id as artifactId, version, abspath, has_source as hasSource, layout
+                    FROM artifacts
+                    WHERE is_indexed = 0
+                `).all() as Artifact[];
 
             console.error(`${artifactsToIndex.length} artifacts need indexing.`);
 
@@ -843,8 +875,12 @@ export class Indexer {
                 // Reclaim what the pass left on the freelist, and drop call edges
                 // when the call graph is off. Runs last: the counts above are
                 // already recorded, and housekeeping must never fail a pass.
+                // Targeted group scans skip maintenance so an interactive lookup
+                // never stalls on a synchronous VACUUM.
                 // refresh() runs it after its own table swap instead.
-                maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: fullScan, vacuum: this.autoVacuum });
+                if (!groupPrefix) {
+                    maintainIndex(db, db.currentPath, { purgeCallEdges: !isCallGraphEnabled(), optimizeFts: fullScan, vacuum: this.autoVacuum });
+                }
             }
 
             console.error(`Indexing complete.`);
