@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import { DB } from '@maven-indexer/engine';
 import { Indexer, Artifact } from '@maven-indexer/engine';
 import { SourceParser } from '@maven-indexer/engine';
@@ -41,55 +42,93 @@ export async function run(
   print('get-class', resultText, opts);
 }
 
+type LocatedResult = { artifact: Artifact; resolvedClassName: string } | { error: string };
+
+async function locateArtifact(
+  indexer: Indexer,
+  clsName: string,
+  coord?: string
+): Promise<LocatedResult> {
+  let resolvedClassName = clsName;
+
+  if (coord) {
+    const parts = coord.split(':');
+    if (parts.length !== 3) {
+      return { error: 'Invalid coordinate format. Expected groupId:artifactId:version' };
+    }
+    const artifact = indexer.getArtifactByCoordinate(parts[0], parts[1], parts[2]);
+    if (!artifact) {
+      return { error: `Artifact ${coord} not found in index.` };
+    }
+    return { artifact, resolvedClassName };
+  }
+
+  const exactMatch = indexer.findClass(clsName);
+
+  if (!exactMatch) {
+    // Try inner class resolution
+    const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
+    if (!innerClassMatch) {
+      const matches = indexer.searchClass(clsName);
+      if (matches.length > 0) {
+        const suggestions = matches.map(m => `- ${m.className}`).join('\n');
+        return { error: `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}` };
+      }
+      return { error: `Class '${clsName}' not found in the index. Try 'search-classes' with a keyword if you are unsure of the full name.` };
+    }
+    resolvedClassName = innerClassMatch.resolvedName;
+
+    const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
+    if (!bestArt) {
+      return { error: `Class '${clsName}' found but no artifacts are associated with it.` };
+    }
+    return { artifact: bestArt, resolvedClassName };
+  }
+
+  const bestArtifact = await ArtifactResolver.resolveBestArtifact(exactMatch.artifacts);
+  if (!bestArtifact) {
+    return { error: `Class '${clsName}' found but no artifacts are associated with it (database inconsistency).` };
+  }
+  return { artifact: bestArtifact, resolvedClassName };
+}
+
 async function resolveOne(
   indexer: Indexer,
   clsName: string,
   type: DetailType,
   coord?: string
 ): Promise<string> {
-  let targetArtifact: Artifact | undefined;
-  let resolvedClassName = clsName;
-
-  if (coord) {
-    const parts = coord.split(':');
-    if (parts.length !== 3) {
-      return 'Invalid coordinate format. Expected groupId:artifactId:version';
-    }
-    targetArtifact = indexer.getArtifactByCoordinate(parts[0], parts[1], parts[2]);
-    if (!targetArtifact) {
-      return `Artifact ${coord} not found in index.`;
-    }
-  } else {
-    const exactMatch = indexer.findClass(clsName);
-
-    if (!exactMatch) {
-      // Try inner class resolution
-      const innerClassMatch = indexer.findEnclosingClasses(clsName)[0];
-      if (!innerClassMatch) {
-        const matches = indexer.searchClass(clsName);
-        if (matches.length > 0) {
-          const suggestions = matches.map(m => `- ${m.className}`).join('\n');
-          return `Class '${clsName}' not found exactly. Did you mean:\n${suggestions}`;
-        }
-        return `Class '${clsName}' not found in the index. Try 'search-classes' with a keyword if you are unsure of the full name.`;
-      }
-      resolvedClassName = innerClassMatch.resolvedName;
-
-      const bestArt = await ArtifactResolver.resolveBestArtifact(innerClassMatch.artifacts);
-      if (!bestArt) {
-        return `Class '${clsName}' found but no artifacts are associated with it.`;
-      }
-      targetArtifact = bestArt;
-    } else {
-      const bestArtifact = await ArtifactResolver.resolveBestArtifact(exactMatch.artifacts);
-      if (!bestArtifact) {
-        return `Class '${clsName}' found but no artifacts are associated with it (database inconsistency).`;
-      }
-      targetArtifact = bestArtifact;
-    }
+  const located = await locateArtifact(indexer, clsName, coord);
+  if ('error' in located) {
+    return located.error;
   }
 
-  const artifact = targetArtifact;
+  let { artifact, resolvedClassName } = located;
+
+  // The index can outlive the JAR it points at: clearing a Maven/Gradle cache
+  // deletes files the index still references. Catch that here and re-index the
+  // owning group so the class resolves against a JAR that actually exists,
+  // instead of letting CFR fail later with a misleading "class not found".
+  const initialMainJarPath = resolveMainJar(artifact);
+  if (!fsSync.existsSync(initialMainJarPath)) {
+    process.stderr.write(
+      `Stale index: JAR missing on disk for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} (${initialMainJarPath}). Re-indexing group '${artifact.groupId}'...\n`
+    );
+    await indexer.index({ groupIdPrefix: artifact.groupId, quickScan: true });
+
+    const retried = await locateArtifact(indexer, clsName, coord);
+    if ('error' in retried) {
+      return `JAR for ${artifact.groupId}:${artifact.artifactId}:${artifact.version} no longer exists on disk and could not be re-located after re-indexing:\n${retried.error}`;
+    }
+
+    const retriedMainJarPath = resolveMainJar(retried.artifact);
+    if (!fsSync.existsSync(retriedMainJarPath)) {
+      return `JAR not found on disk for ${retried.artifact.groupId}:${retried.artifact.artifactId}:${retried.artifact.version} (${retriedMainJarPath}). The index is stale — run 'maven-indexer-cli refresh-index'.`;
+    }
+
+    artifact = retried.artifact;
+    resolvedClassName = retried.resolvedClassName;
+  }
 
   let detail: Awaited<ReturnType<typeof SourceParser.getClassDetail>> = null;
   let usedDecompilation = false;
